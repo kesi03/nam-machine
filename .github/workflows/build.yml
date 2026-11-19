@@ -42,4 +42,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nam-chain
-          path: sdk/build/nam-chain.zip
+          path: |
+            sdk/build/nam-chain.zip
+            sdk/build/nam-chain.wasm

@@ -9,6 +9,7 @@
 #include "vibe_gfx.h"
 #include "vibe_dsp.h"
 #include "nam_model.h"
+#include "nam_config.h"
 
 VIBE_PARALLEL_AUDIO
 
@@ -19,9 +20,13 @@ VIBE_PARALLEL_AUDIO
 #define LOAD_READ_CHUNK 16384
 #define LOAD_READS_PER_TICK 8
 #define UI_ROWS 8
+#define ED_CHUNK 2048
+#define ED_OUT_MAX 512
 
 enum { UI_CHAIN, UI_BROWSER };
 enum { L_IDLE, L_STAT, L_READ, L_APPLY, L_CLEAR };
+enum { LK_MODEL, LK_CONFIG };
+enum { UP_IDLE, UP_DATA };
 
 static float sr = 48000.0f;
 
@@ -48,11 +53,24 @@ static float ui_levels[NAM_SLOTS];
 static float ui_chain_f = (float)NAM_SLOTS;
 
 /* Control-flow-only loader state. */
-static int load_state = L_IDLE, load_slot, load_bank, load_len;
+static int load_state = L_IDLE, load_slot, load_bank, load_len, load_kind = LK_MODEL;
 static uint64_t load_off, load_size;
 static char load_path[VIBE_MEDIA_PATH];
 static char load_name[128];
 static uint8_t filebuf[NAM_MAX_FILE + 1];
+
+/* A config load queues one model per slot; each one still swaps its own bank. */
+static nam_chain_cfg cfg;
+static char cfg_base[VIBE_MEDIA_PATH];
+static int cfg_next, cfg_active, cfg_failures;
+static char src_keys[16][48];
+static int nsrc;
+
+/* Bytes from the Editor page: chunked upload into the same static file buffer. */
+static int up_state = UP_IDLE, up_slot, up_kind, up_off, up_len;
+static char up_name[128];
+static uint8_t ed_out[ED_OUT_MAX];
+static int ed_out_len, ed_pending;
 
 static const char *const ON_OFF[] = { "OFF", "ON" };
 #define PLEVEL(n) { "slot" #n "_level", "Slot " #n " Level", 0.0f, 2.0f, 1.0f, "", 0, 0 }
@@ -79,6 +97,9 @@ static int sget(int *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 static void sset(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 
 static void work(void);
+static void cfg_advance(void);
+static void ed_queue_status(void);
+static void ed_flush(void);
 
 /* ---- tiny string helpers (no libc) ------------------------------------------ */
 
@@ -160,6 +181,81 @@ static int ext_is(const char *p, const char *ext)
     dot++; ext++;
   }
   return *dot == 0 && *ext == 0;
+}
+
+static int streq_n(const char *a, const char *b, int n)
+{
+  int i;
+  for (i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+static void parse_sources(const char *buf, int len)
+{
+  const char *p = buf, *end = buf + len;
+  nsrc = 0;
+  while (p < end && nsrc < (int)(sizeof src_keys / sizeof src_keys[0])) {
+    const char *nl = p;
+    while (nl < end && *nl != '\n') nl++;
+    if (nl > p && field_copy(p, 0, src_keys[nsrc], sizeof src_keys[0])) nsrc++;
+    p = nl < end ? nl + 1 : nl;
+  }
+}
+
+static int media_absolute(const char *p)
+{
+  int n = 0, k, m;
+  while (p[n] && p[n] != '/') n++;
+  if (!p[n] || n < 1 || n >= (int)sizeof src_keys[0]) return 0;
+  for (k = 0; k < nsrc; k++) {
+    m = 0;
+    while (src_keys[k][m]) m++;
+    if (m == n && streq_n(p, src_keys[k], n)) return 1;
+  }
+  return 0;
+}
+
+static void cfg_resolve(const char *rel, char *out, int max)
+{
+  if (media_absolute(rel)) { scpy(out, rel, max); return; }
+  if (cfg_base[0]) scpy(out, cfg_base, max);
+  else if (nsrc > 0) scpy(out, src_keys[0], max);
+  else out[0] = 0;
+  if (out[0]) scat(out, "/", max);
+  scat(out, rel, max);
+}
+
+static void ed_send(const uint8_t *b, int n)
+{
+  if (n < 1 || n > ED_OUT_MAX) return;
+  for (int i = 0; i < n; i++) ed_out[i] = b[i];
+  ed_out_len = n;
+  ed_pending = 1;
+}
+
+static void ed_flush(void)
+{
+  if (!ed_pending) return;
+  if (vibe_editor_post(ed_out, ed_out_len) == 0) ed_pending = 0;
+}
+
+static void ed_queue_status(void)
+{
+  char t[32], line[ED_OUT_MAX];
+  int n = 0;
+  line[0] = 0;
+  scpy(line, status, sizeof line);
+  for (int i = 0; i < NAM_SLOTS; i++) {
+    scat(line, "\n", sizeof line);
+    vg_itoa(i + 1, t);
+    scat(line, t, sizeof line);
+    scat(line, ":", sizeof line);
+    scat(line, g_names[i], sizeof line);
+  }
+  while (line[n]) n++;
+  ed_out[0] = 2;
+  for (int i = 0; i < n; i++) ed_out[1 + i] = (uint8_t)line[i];
+  ed_send(ed_out, 1 + n);
 }
 
 /* ---- shared-state helpers (control flow) ------------------------------------ */
@@ -248,30 +344,72 @@ static void up(void)
   scpy(status, cur_dir[0] ? cur_dir : "media sources", sizeof status);
 }
 
-static void start_load(const char *path)
+static void start_load_at(const char *path, int slot, int kind)
 {
   if (!path || !path[0]) return;
-  if (load_state != L_IDLE) { scpy(status, "loader busy", sizeof status); return; }
+  if (load_state != L_IDLE) { scpy(status, "loader busy", sizeof status); ed_queue_status(); return; }
+  if (slot < 0 || slot >= NAM_SLOTS) return;
   scpy(load_path, path, sizeof load_path);
   scpy(load_name, base_of(path), sizeof load_name);
-  load_slot = sel_slot;
-  load_bank = 1 - ST_BANK(aget(&g_state[sel_slot]));
+  load_slot = slot;
+  load_bank = 1 - ST_BANK(aget(&g_state[slot]));
   load_off = load_len = 0;
   load_size = 0;
+  load_kind = kind;
   load_state = L_STAT;
-  status_num("loading ", sel_slot + 1, "");
-  scat(status, ": ", sizeof status);
-  scat(status, load_name, sizeof status);
+  if (kind == LK_CONFIG) {
+    cfg_active = 0;
+    scpy(status, "reading chain config", sizeof status);
+  } else {
+    status_num("loading ", slot + 1, "");
+    scat(status, ": ", sizeof status);
+    scat(status, load_name, sizeof status);
+  }
+  ed_queue_status();
   work();
+}
+
+static void start_load(const char *path)
+{
+  start_load_at(path, sel_slot, LK_MODEL);
+}
+
+static void cfg_advance(void)
+{
+  char path[VIBE_MEDIA_PATH];
+  int slot;
+  if (!cfg_active) return;
+  while (cfg_next < NAM_SLOTS && !cfg.file[cfg_next][0]) cfg_next++;
+  if (cfg_next >= NAM_SLOTS) {
+    cfg_active = 0;
+    {
+      char t[24];
+      scpy(status, "config ", sizeof status);
+      scat(status, vg_itoa(cfg.slots - cfg_failures, t), sizeof status);
+      scat(status, "/", sizeof status);
+      scat(status, vg_itoa(cfg.slots, t), sizeof status);
+      scat(status, " slots ready", sizeof status);
+    }
+    log2("nam config ok: ", cfg.name);
+    ed_queue_status();
+    return;
+  }
+  slot = cfg_next++;
+  cfg_resolve(cfg.file[slot], path, sizeof path);
+  start_load_at(path, slot, LK_MODEL);
 }
 
 static void start_clear(int slot)
 {
-  if (load_state != L_IDLE) { scpy(status, "loader busy", sizeof status); return; }
+  if (load_state != L_IDLE) { scpy(status, "loader busy", sizeof status); ed_queue_status(); return; }
+  if (slot < 0 || slot >= NAM_SLOTS) return;
   load_slot = slot;
   load_bank = 1 - ST_BANK(aget(&g_state[slot]));
+  load_kind = LK_MODEL;
+  cfg_active = 0;
   load_state = L_CLEAR;
   status_num("clearing slot ", slot + 1, "");
+  ed_queue_status();
   work();
 }
 
@@ -286,12 +424,57 @@ static void fail_load(const char *why)
   load_state = L_IDLE;
   scpy(status, why, sizeof status);
   log2("nam load failed: ", why);
+  if (cfg_active) {
+    cfg_failures++;
+    ed_queue_status();
+    cfg_advance();
+  } else {
+    ed_queue_status();
+  }
 }
 
 static void parse_loaded_file(void)
 {
   nam_bank *b = &banks[load_slot][load_bank];
   int r;
+
+  if (load_kind == LK_CONFIG) {
+    nam_chain_cfg parsed;
+    char t[24];
+    int i, n, last = -1;
+    if (nam_cfg_parse((const char *)filebuf, load_len, &parsed) != 0) {
+      fail_load("invalid chain config");
+      return;
+    }
+    cfg = parsed;
+    n = 0;
+    while (load_path[n]) { if (load_path[n] == '/') last = n; n++; }
+    if (last >= 0) {
+      for (i = 0; i < last; i++) cfg_base[i] = load_path[i];
+      cfg_base[last] = 0;
+    } else cfg_base[0] = 0;
+
+    for (i = 0; i < NAM_SLOTS; i++) {
+      set_level(i, (int)(cfg.level[i] * 1000.0f + 0.5f));
+      aset(&g_state[i], ST_MAKE(ST_BANK(aget(&g_state[i])), cfg.on[i]));
+      vibe_param_set(NAM_SLOTS + i, cfg.on[i] ? 0.0f : 1.0f);
+      ui_levels[i] = cfg.level[i];
+    }
+    set_chain(cfg.chain);
+    scpy(status, "config ", sizeof status);
+    scat(status, cfg.name, sizeof status);
+    scat(status, ": ", sizeof status);
+    scat(status, vg_itoa(cfg.slots, t), sizeof status);
+    scat(status, " slot(s)", sizeof status);
+    sset(&g_writing, 0);
+    load_state = L_IDLE;
+    cfg_next = cfg_failures = 0;
+    cfg_active = 1;
+    log2("nam config loaded: ", cfg.name);
+    ed_queue_status();
+    cfg_advance();
+    return;
+  }
 
   nam_bank_init(b, load_name);
   if (ext_is(load_name, "nam")) {
@@ -326,6 +509,8 @@ static void parse_loaded_file(void)
   status_num("slot ", load_slot + 1, ": ");
   scat(status, g_names[load_slot], sizeof status);
   log2("nam load ok: ", g_names[load_slot]);
+  ed_queue_status();
+  if (cfg_active) cfg_advance();
 }
 
 static void open_sel(void)
@@ -344,6 +529,8 @@ static void open_sel(void)
     sel_entry = entry_top = 0;
     list_want = 1;
     scpy(status, cur_dir, sizeof status);
+  } else if (ext_is(name, "json") || ext_is(name, "cfg")) {
+    start_load_at(path, sel_slot, LK_CONFIG);
   } else {
     start_load(path);
   }
@@ -386,6 +573,7 @@ static void work(void)
       return;
     }
     listbuf[r] = 0;
+    parse_sources(listbuf, r);
     if (ui_mode == UI_BROWSER && !cur_dir[0]) {
       parse_lines(listbuf, r);
       scpy(status, nentries ? "pick a media source" : "no media sources", sizeof status);
@@ -502,6 +690,132 @@ static void handle_value(int id)
   }
 }
 
+static uint32_t rd32le(const uint8_t *p)
+{
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void path_from_bytes(const uint8_t *b, int n, char *dst, int max)
+{
+  int i = 0;
+  if (max < 1) return;
+  while (i < n && i < max - 1 && b[i]) { dst[i] = (char)b[i]; i++; }
+  dst[i] = 0;
+}
+
+static void handle_editor_data(const uint8_t *b, int n)
+{
+  int cmd, len, i;
+  uint32_t off;
+  char path[VIBE_MEDIA_PATH];
+
+  if (!b || n < 1) return;
+  cmd = b[0];
+  if (cmd == 0x20) { ed_queue_status(); return; }
+
+  if (cmd == 0x10) {
+    if (n < 8 || b[7] > 127 || n < 8 + b[7]) {
+      scpy(status, "bad upload header", sizeof status); ed_queue_status(); return;
+    }
+    if (load_state != L_IDLE || up_state != UP_IDLE || b[1] >= NAM_SLOTS ||
+        (b[2] != 0 && b[2] != 1)) {
+      scpy(status, "loader or upload busy", sizeof status); ed_queue_status(); return;
+    }
+    len = (int)rd32le(b + 3);
+    if (len < 1 || len > NAM_MAX_FILE) {
+      scpy(status, "file is over 1 MB", sizeof status); ed_queue_status(); return;
+    }
+    for (i = 0; i < b[7]; i++) up_name[i] = (char)b[8 + i];
+    up_name[b[7]] = 0;
+    up_slot = b[1];
+    up_kind = b[2] ? LK_CONFIG : LK_MODEL;
+    up_len = len;
+    up_off = 0;
+    up_state = UP_DATA;
+    if (len < 1024) {
+      char t[24];
+      scpy(status, "uploading ", sizeof status);
+      scat(status, vg_itoa(len, t), sizeof status);
+      scat(status, " bytes", sizeof status);
+    } else status_num("uploading ", len / 1024, " KB");
+    ed_queue_status();
+    return;
+  }
+
+  if (cmd == 0x11) {
+    int take;
+    if (n < 5 || up_state != UP_DATA) return;
+    off = rd32le(b + 1);
+    take = n - 5;
+    if ((int)off != up_off || take < 0 || up_off + take > up_len) {
+      scpy(status, "upload out of order", sizeof status);
+      up_state = UP_IDLE;
+      ed_queue_status();
+      return;
+    }
+    for (i = 0; i < take; i++) filebuf[up_off + i] = b[5 + i];
+    up_off += take;
+    return;
+  }
+
+  if (cmd == 0x12) {
+    if (up_state != UP_DATA) return;
+    if (up_off != up_len) {
+      scpy(status, "upload incomplete", sizeof status);
+      up_state = UP_IDLE;
+      ed_queue_status();
+      return;
+    }
+    filebuf[up_len] = 0;
+    scpy(load_name, up_name, sizeof load_name);
+    load_slot = up_slot;
+    load_bank = 1 - ST_BANK(aget(&g_state[up_slot]));
+    load_off = load_len = up_len;
+    load_size = (uint64_t)up_len;
+    load_kind = up_kind;
+    load_path[0] = 0;
+    up_state = UP_IDLE;
+    if (up_kind == LK_CONFIG) cfg_active = 0;
+    load_state = L_APPLY;
+    scpy(status, "parsing uploaded file", sizeof status);
+    ed_queue_status();
+    work();
+    return;
+  }
+
+  if (cmd == 0x13) {
+    up_state = UP_IDLE;
+    scpy(status, "upload cancelled", sizeof status);
+    ed_queue_status();
+    return;
+  }
+
+  if (cmd == 0x21) {
+    path_from_bytes(b + 1, n - 1, path, sizeof path);
+    start_load_at(path, sel_slot, LK_CONFIG);
+    return;
+  }
+
+  if (cmd == 0x22) {
+    if (n < 2 || b[1] >= NAM_SLOTS) return;
+    sel_slot = b[1];
+    path_from_bytes(b + 2, n - 2, path, sizeof path);
+    start_load_at(path, sel_slot, LK_MODEL);
+    return;
+  }
+
+  if (cmd == 0x23) {
+    if (n < 2 || b[1] >= NAM_SLOTS) return;
+    sel_slot = b[1];
+    start_clear(b[1]);
+    return;
+  }
+
+  scpy(status, "unknown editor command", sizeof status);
+  ed_queue_status();
+}
+
 static void handle_button(const vibe_event *e)
 {
   int id = e->id;
@@ -553,6 +867,11 @@ void vibe_on_event(const vibe_event *e)
   if (!e) return;
   vf_enable(ui_mode == UI_CHAIN && !help);
 
+  if (e->type == VIBE_EV_EDITOR_DATA) {
+    handle_editor_data(vibe_editor_data(), (int)e->value);
+    return;
+  }
+
   if (e->type == VIBE_EV_MEDIA) {
     if (e->id == VIBE_MEDIA_EV_SOURCES) {
       src_want = 1;
@@ -565,7 +884,8 @@ void vibe_on_event(const vibe_event *e)
       int pad = -1, x = -1, y = -1;
       if (vibe_media_dropped(path, sizeof path, &pad, &x, &y) == 1) {
         sel_slot = pad >= 0 && pad < NAM_SLOTS ? pad : sel_slot;
-        start_load(path);
+        if (ext_is(path, "json") || ext_is(path, "cfg")) start_load_at(path, sel_slot, LK_CONFIG);
+        else start_load(path);
       }
     }
     return;
@@ -700,6 +1020,7 @@ void vibe_on_draw(uint16_t *fb)
 {
   char t[32];
   work();
+  ed_flush();
   vg_begin(fb);
   vf_enable(ui_mode == UI_CHAIN && !help);
   vibe_link_page(help ? "CONTROLS" : ui_mode == UI_BROWSER ? "MEDIA" : "NAM CHAIN");
@@ -760,6 +1081,12 @@ void vibe_on_init(float sample_rate)
   ui_mode = UI_CHAIN;
   help = 0;
   load_state = L_IDLE;
+  load_kind = LK_MODEL;
+  cfg_active = cfg_next = cfg_failures = 0;
+  cfg_base[0] = 0;
+  nsrc = 0;
+  up_state = UP_IDLE;
+  ed_pending = ed_out_len = 0;
   src_want = 1;
   list_want = 0;
   scpy(status, "ready - K5 opens the media browser", sizeof status);
@@ -787,7 +1114,8 @@ void vibe_on_init(float sample_rate)
     int pad = -1, x = -1, y = -1;
     if (vibe_media_dropped(path, sizeof path, &pad, &x, &y) == 1) {
       if (pad >= 0 && pad < NAM_SLOTS) sel_slot = pad;
-      start_load(path);
+      if (ext_is(path, "json") || ext_is(path, "cfg")) start_load_at(path, sel_slot, LK_CONFIG);
+      else start_load(path);
     }
   }
   work();

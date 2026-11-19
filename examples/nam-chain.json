@@ -1,0 +1,12 @@
+{
+  "format": "nam-chain",
+  "version": 1,
+  "name": "Example rig",
+  "chain": 4,
+  "slots": [
+    { "file": "models/ts808.nam", "level": 1.0, "on": true },
+    { "file": "models/plexi.nam", "level": 0.85, "on": true },
+    { "file": "irs/greenback.wav", "level": 0.9, "on": true },
+    { "file": "", "level": 1.0, "on": false }
+  ]
+}
