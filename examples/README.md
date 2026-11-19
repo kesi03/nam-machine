@@ -7,6 +7,8 @@ genre-specific EQ/FX settings baked into `nam-chain.json`.
 Guitar and bass are deliberately kept in separate folders. In the FX column,
 `mod 1` is chorus; `delay`/`verb` are mix levels from 0 to 1.
 
+Pedal-only captures are in [`pedals/`](pedals/README.md).
+
 ## Guitar
 
 | Package | Model | IR | EQ B/M/T (dB) | FX | Tone |
