@@ -88,7 +88,7 @@ Validate the resulting WASM against the firmware manifest for 5 seconds:
 node sdk/tools/vibe-check.mjs sdk/build/nam-chain.wasm --manifest firmware/nam-chain/firmware.json --seconds 5
 ```
 
-The GitHub Action (`.github/workflows/build.yml`) runs the same build and validation on `ubuntu-latest` using **Zig 0.13.0** and Node 20, and uploads both `nam-chain.zip` and the raw `nam-chain.wasm` as the `nam-chain` artifact.
+The GitHub Action (`.github/workflows/build.yml`) runs the same build and validation on `ubuntu-latest` using **Zig 0.13.0** and Node 24, and uploads both `nam-chain.zip` and the raw `nam-chain.wasm` as the `nam-chain` artifact.
 
 ## License
 
