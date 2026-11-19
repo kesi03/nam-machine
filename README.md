@@ -57,10 +57,51 @@ See [`examples/nam-chain.json`](examples/nam-chain.json). `level` is linear gain
 
 The ZIP contains a custom Editor page (`nam-chain.editor/`) with every parameter, the live slot names, and two ways to move files:
 
-- **Upload** `.nam`, `.wav`, `.json` or `.cfg` files from the computer. Files are sent in 2 KB messages over `window.vibe.send()` into the same 1 MB static buffer the media loader uses; a `.json`/`.cfg` file applies as a chain config. No host or network access is involved.
+- **Upload** `.nam`, `.wav`, `.json`, `.cfg` or `.namchain.zip` files from the computer. Files are sent in 2 KB messages over `window.vibe.send()` into the same 1 MB static buffer the media loader uses; a `.json`/`.cfg` file applies as a chain config, and a package uploads every model into its mapped slot and then applies the saved EQ/FX settings. No host or network access is involved.
 - **Load from media**: type a host media path and press **LOAD CONFIG FROM MEDIA** or **LOAD MODEL INTO SLOT**.
 
 The firmware remains fully playable from the hardware layout without the Editor page. The page only sends bytes/parameters; parsing, prewarm and bank publication stay in the control flow.
+
+## Packages and TONE3000
+
+Use the Python CLI in [`tools/`](tools/README.md) to build a self-contained package. Install it once from the repository root:
+
+```sh
+python -m pip install -e ./tools
+```
+
+That provides the `nampack` command. You can also run the script directly as `python tools/nampack.py`.
+
+```sh
+nampack pack \
+  --name "Plexi + Greenback" \
+  --file 1=models/plexi.nam \
+  --file 2=irs/greenback.wav \
+  --config examples/nam-chain.json \
+  --out plexi.namchain.zip
+```
+
+`--file [SLOT=]PATH` may be repeated up to eight times. The ZIP contains `manifest.json`, `nam-chain.json`, the models under `files/`, and a `README.txt`. Drop that ZIP onto the Editor page's upload control: it uploads each `.nam`/`.wav` into its target slot and applies the `chain`, `tone` and `fx` values from the config. You can also unpack it onto host media and load `nam-chain.json` from the media browser:
+
+```sh
+nampack inspect plexi.namchain.zip
+nampack unpack plexi.namchain.zip --out usb/namchain/
+```
+
+`nampack` can search TONE3000, list the files in a tone, download them, and keep a local library in sync. Set `TONE3000_SECRET_KEY` (or use `nampack login` with a publishable key), then:
+
+```sh
+nampack search --query "plexi" --format nam
+nampack models --tone 12345 --urls
+nampack sync --tone 12345 --out ~/.cache/namchain/library
+nampack library --out ~/.cache/namchain/library
+nampack pack --name "JCM800 Rig" --tone 12345 \
+  --file irs/greenback.wav --out jcm800.namchain.zip
+```
+
+`sync` downloads only missing or invalid files, records source URLs and SHA-256 hashes in `library.json`, and supports `--force` / `--prune`. `fetch` is the one-shot download command. A2 and other unsupported formats are skipped unless you explicitly list them with `models --all-files`.
+
+This firmware supports A1 WaveNet / Linear NAM models and custom models, **not A2**. `nampack` defaults to A1 + custom and validates every file before packaging: models must be valid supported `.nam` JSON, IRs must be mono RIFF/WAVE, and each file must fit the firmware's 1 MB buffer. Respect the license attached to each TONE3000 tone. See [`tools/README.md`](tools/README.md) for the full CLI reference.
 
 ## Pages and controls
 
