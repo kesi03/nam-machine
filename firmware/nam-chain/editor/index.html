@@ -34,11 +34,22 @@
   #status { margin-top: 12px; color: var(--vibe-accent, #ff6a1a); min-height: 20px; }
   #progress { color: var(--vibe-muted, #9ca3af); }
   code { color: #6ee7a8; }
+  .tone { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; max-width: 460px; }
+  .band { display: grid; justify-items: center; gap: 6px; }
+  .band span { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--vibe-muted, #9ca3af); }
+  .band input[type=range] { writing-mode: vertical-lr; direction: rtl; width: 28px; height: 130px;
+                            accent-color: var(--vibe-accent, #ff6a1a); }
+  .band b { font-variant-numeric: tabular-nums; color: var(--vibe-fg, #e6eaf2); min-height: 18px; }
+  .fxnote { margin: 10px 0 0; color: var(--vibe-muted, #9ca3af); }
 </style>
 </head>
 <body>
 <h1>NAM CHAIN</h1>
 <p class="lead">Eight serial NAM / IR slots. Files stay on host media or arrive by upload and drag &amp; drop.</p>
+
+<h2>Tone</h2>
+<div class="panel tone" id="tone"></div>
+<p class="fxnote">EQ is post-chain. Gate, compressor, modulation, delay and reverb are in Live controls below.</p>
 
 <h2>Live controls</h2>
 <div class="grid" id="params"></div>
@@ -73,12 +84,27 @@
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   const params = $('params'), slotsEl = $('slots'), statusEl = $('status'), progress = $('progress');
-  const slotSel = $('slot'), pathIn = $('path');
-  const controls = [];
+  const toneEl = $('tone'), slotSel = $('slot'), pathIn = $('path');
+  const controls = [], bands = [];
+  const eqIds = ['eq_bass', 'eq_mid', 'eq_treble'];
 
   for (let i = 1; i <= 8; i++) slotSel.add(new Option('slot ' + i, String(i - 1)));
 
+  for (const key of eqIds) {
+    const p = vibe.params.find((q) => q.id === key);
+    if (!p) continue;
+    const box = document.createElement('div'); box.className = 'band';
+    const name = document.createElement('span'); name.textContent = p.name;
+    const slider = document.createElement('input'); slider.type = 'range';
+    slider.min = 0; slider.max = 1000; slider.step = 1;
+    const val = document.createElement('b');
+    slider.oninput = () => vibe.set(p.i, p.min + (+slider.value) / 1000 * (p.max - p.min));
+    box.append(name, slider, val); toneEl.append(box);
+    bands.push({ p, slider, val });
+  }
+
   for (const p of vibe.params) {
+    if (p.id && p.id.startsWith('eq_')) continue;
     const row = document.createElement('div'); row.className = 'ctl';
     const name = document.createElement('span'); name.textContent = p.name; name.style.textAlign = 'left';
     const val = document.createElement('span'); val.textContent = '';
@@ -97,6 +123,11 @@
   }
 
   vibe.onValues((values) => {
+    for (const { p, slider, val } of bands) {
+      const v = values[p.i], norm = (v - p.min) / (p.max - p.min || 1);
+      if (document.activeElement !== slider) slider.value = String(Math.round(norm * 1000));
+      val.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + ' dB';
+    }
     for (const { p, input, val } of controls) {
       const v = values[p.i], norm = (v - p.min) / (p.max - p.min || 1);
       if (p.steps > 1 && p.choices && p.choices.length) {

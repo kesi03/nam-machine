@@ -3,6 +3,25 @@
   "version": 1,
   "name": "Example rig",
   "chain": 4,
+  "tone": {
+    "bass": 2.5,
+    "mid": -1.5,
+    "treble": 3.0
+  },
+  "fx": {
+    "on": true,
+    "gate": -55,
+    "comp": 0.3,
+    "mod_type": 0,
+    "mod_rate": 0.3,
+    "mod_depth": 0.5,
+    "mod_mix": 0.3,
+    "delay_mix": 0.2,
+    "delay_ms": 380,
+    "delay_fb": 0.3,
+    "reverb_mix": 0.15,
+    "reverb_room": 0.5
+  },
   "slots": [
     { "file": "models/ts808.nam", "level": 1.0, "on": true },
     { "file": "models/plexi.nam", "level": 0.85, "on": true },

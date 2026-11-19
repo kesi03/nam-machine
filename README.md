@@ -10,6 +10,8 @@ NAM CHAIN is a Vibe FM firmware that chains up to **8 serial slots**. Each slot 
 - Unsupported NAM architectures are rejected rather than silently mis-rendered.
 - Parallel-audio safe: media, parsing, prewarm, and drawing never call into the audio path.
 - A JSON chain config can load several slots at once, including levels and bypass state.
+- Post-chain tone section: 3-band EQ (bass / middle / treble), noise gate, compressor, chorus / flanger / phaser, delay and reverb — all in static memory and parallel-audio safe.
+- Tone3000-inspired **TONE** page with a response curve and three bipolar dB faders, plus a separate FX rack page.
 - Editor page with chunked file upload and live slot/status feedback.
 
 ## Loading models
@@ -28,6 +30,18 @@ Select any `.json`/`.cfg` file in the media browser to load an entire chain. Pat
   "version": 1,
   "name": "Example rig",
   "chain": 4,
+  "tone": { "bass": 2.5, "mid": -1.5, "treble": 3.0 },
+  "fx": {
+    "on": true,
+    "gate": -55,
+    "comp": 0.3,
+    "mod_type": 0,
+    "delay_mix": 0.2,
+    "delay_ms": 380,
+    "delay_fb": 0.3,
+    "reverb_mix": 0.15,
+    "reverb_room": 0.5
+  },
   "slots": [
     { "file": "models/ts808.nam", "level": 1.0, "on": true },
     { "file": "models/plexi.nam", "level": 0.85, "on": true },
@@ -37,7 +51,7 @@ Select any `.json`/`.cfg` file in the media browser to load an entire chain. Pat
 }
 ```
 
-See [`examples/nam-chain.json`](examples/nam-chain.json). `level` is linear gain 0..2; `on: false` bypasses the slot. `bypass: true` is accepted as the inverse of `on`. Missing `slots` entries stay empty; missing `chain` means all eight slots.
+See [`examples/nam-chain.json`](examples/nam-chain.json). `level` is linear gain 0..2; `on: false` bypasses the slot. `bypass: true` is accepted as the inverse of `on`. Missing `slots` entries stay empty; missing `chain` means all eight slots. The optional `tone` and `fx` objects set the post-chain EQ and effects; omitted keys keep their defaults. `mod_type` is 0 = off, 1 = chorus, 2 = flanger, 3 = phaser. All effects run **after** the NAM chain and before the output.
 
 ## Editor page and uploads
 
@@ -48,22 +62,25 @@ The ZIP contains a custom Editor page (`nam-chain.editor/`) with every parameter
 
 The firmware remains fully playable from the hardware layout without the Editor page. The page only sends bytes/parameters; parsing, prewarm and bank publication stay in the control flow.
 
-## Controls
+## Pages and controls
 
-| Control | Action |
-| --- | --- |
-| F1–F6 | Select slot 1–6 |
-| K1 | Clear the selected slot |
-| K2 | Bypass / unbypass the selected slot |
-| K3 / K4 | Lower / raise slot level |
-| K5 | Open the media browser |
-| K6 | Enable all slots |
-| DATA / encoder 1 | Move through slots or media entries |
-| ENTER / DATA push | Open a folder or load a highlighted file |
-| RETURN | Up one folder / back to the chain view |
-| MENU | Toggle chain and browser views |
-| REC / STOP / PLAY | Reset levels / stop / start the chain |
-| HOME | Control overview |
+**MENU** (or encoder A) cycles **TONE → SLOTS → FX → MEDIA**. TONE is the default page: a response curve over three bipolar BASS / MIDDLE / TREBLE faders, with a strip that opens each effect.
+
+| Control | TONE page | FX page | SLOTS page |
+| --- | --- | --- | --- |
+| F1–F3 | Select bass / mid / treble | Gate / Comp / Mod | Select slot 1–3 |
+| F4 | Open FX page | Delay | Select slot 4 |
+| F5 | Open SLOTS page | Reverb | Select slot 5 |
+| F6 | Open media browser | Back to TONE | Select slot 6 |
+| K1 | Reset EQ | Reset selected effect | Clear selected slot |
+| K2 | Toggle all FX | Toggle selected effect | Bypass / unbypass slot |
+| K3 / K4 | Lower / raise selected band | Lower / raise the main knob | Lower / raise slot level |
+| Encoders 1–3 | Bass / mid / treble | The effect's knobs | Slot / level / chain |
+| Encoder A | Cycle pages | Cycle pages | Cycle pages |
+
+Shared controls: **K5** opens the media browser, **K6** enables all slots, **LEFT / RIGHT** moves the selection, **ENTER / DATA push** opens a folder or loads a file in the browser (and switches TONE ↔ FX), **RETURN** goes back one level, **REC** resets the current page, **STOP / PLAY** stops / starts the chain, **HOME** shows the control overview.
+
+The Editor page lists every parameter (EQ bands, gate threshold, compressor amount, delay, modulation and reverb) alongside the slot controls, so a DAW or browser can automate the whole tone section.
 
 ## Build and validate locally
 

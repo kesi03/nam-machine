@@ -10,6 +10,7 @@
 #include "vibe_dsp.h"
 #include "nam_model.h"
 #include "nam_config.h"
+#include "fx.h"
 
 VIBE_PARALLEL_AUDIO
 
@@ -23,10 +24,37 @@ VIBE_PARALLEL_AUDIO
 #define ED_CHUNK 2048
 #define ED_OUT_MAX 512
 
-enum { UI_CHAIN, UI_BROWSER };
+enum { UI_TONE, UI_CHAIN, UI_BROWSER, UI_FX };
 enum { L_IDLE, L_STAT, L_READ, L_APPLY, L_CLEAR };
 enum { LK_MODEL, LK_CONFIG };
 enum { UP_IDLE, UP_DATA };
+enum { FX_GATE, FX_COMP, FX_MOD, FX_DELAY, FX_REVERB, FX_N };
+
+/* DAW / Editor parameter ids. */
+enum {
+  P_SLOT_LEVEL = 0,
+  P_SLOT_BYPASS = NAM_SLOTS,
+  P_CHAIN = NAM_SLOTS * 2,
+  P_EQ_BASS, P_EQ_MID, P_EQ_TREBLE,
+  P_GATE, P_COMP, P_DELAY_MIX, P_DELAY_MS, P_DELAY_FB,
+  P_MOD_TYPE, P_MOD_RATE, P_MOD_DEPTH, P_MOD_MIX,
+  P_REVERB_MIX, P_REVERB_ROOM, P_FX_ON,
+  P_COUNT
+};
+#define P_FX_FIRST P_EQ_BASS
+#define P_FX_LAST  P_FX_ON
+
+/* Tone3000-inspired palette: charcoal panels, warm amber accent. */
+#define C_BG     0x0B0F17
+#define C_PANEL  0x151C2A
+#define C_PANEL2 0x202A3C
+#define C_ACC    0xF0A64A
+#define C_FG     0xE9EEF7
+#define C_MUTED  0x8B95A7
+#define C_DIM    0x5B6577
+#define C_GREEN  0x6EE7A8
+#define C_RED    0xFF6B6B
+#define C_BLUE   0x5AB6FF
 
 static float sr = 48000.0f;
 
@@ -41,9 +69,13 @@ static int g_chain = NAM_SLOTS;
 static int g_master = 1;
 static char g_names[NAM_SLOTS][NAM_MAX_NAME];
 static int g_writing;                   /* 0 = idle; otherwise slot * NAM_BANKS + bank + 1 */
+/* Post-chain FX parameters, indexed by id - P_FX_FIRST. Every entry is a
+ * single-writer 32-bit value read atomically by either flow. */
+static int g_fx[P_COUNT - P_FX_FIRST];
 
 /* Control-flow-only UI state. */
-static int ui_mode = UI_CHAIN, sel_slot, sel_entry, help;
+static int ui_mode = UI_TONE, sel_slot, sel_entry, help;
+static int sel_band, fx_sel;
 static char status[128];
 static char cur_dir[VIBE_MEDIA_PATH];
 static char entries[24][128];
@@ -51,6 +83,8 @@ static int nentries, entry_top;
 static int src_want = 1, list_want;
 static float ui_levels[NAM_SLOTS];
 static float ui_chain_f = (float)NAM_SLOTS;
+static float ui_eq_f[3];
+static float ui_fx_f[3];
 
 /* Control-flow-only loader state. */
 static int load_state = L_IDLE, load_slot, load_bank, load_len, load_kind = LK_MODEL;
@@ -73,22 +107,57 @@ static uint8_t ed_out[ED_OUT_MAX];
 static int ed_out_len, ed_pending;
 
 static const char *const ON_OFF[] = { "OFF", "ON" };
+static const char *const MOD_KINDS[] = { "OFF", "CHORUS", "FLANGER", "PHASER" };
 #define PLEVEL(n) { "slot" #n "_level", "Slot " #n " Level", 0.0f, 2.0f, 1.0f, "", 0, 0 }
 #define PBYPASS(n) { "slot" #n "_bypass", "Slot " #n " Bypass", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF }
 static const vibe_param PARAMS[] = {
   PLEVEL(1), PLEVEL(2), PLEVEL(3), PLEVEL(4), PLEVEL(5), PLEVEL(6), PLEVEL(7), PLEVEL(8),
   PBYPASS(1), PBYPASS(2), PBYPASS(3), PBYPASS(4), PBYPASS(5), PBYPASS(6), PBYPASS(7), PBYPASS(8),
-  { "chain_slots", "Chain Slots", 1.0f, (float)NAM_SLOTS, (float)NAM_SLOTS, "", 0, 0 }
+  { "chain_slots", "Chain Slots", 1.0f, (float)NAM_SLOTS, (float)NAM_SLOTS, "", 0, 0 },
+  { "eq_bass", "Bass", -18.0f, 18.0f, 0.0f, "dB", 0, 0 },
+  { "eq_mid", "Middle", -18.0f, 18.0f, 0.0f, "dB", 0, 0 },
+  { "eq_treble", "Treble", -18.0f, 18.0f, 0.0f, "dB", 0, 0 },
+  { "gate_thr", "Gate Threshold", -80.0f, -10.0f, -80.0f, "dB", 0, 0 },
+  { "comp", "Compressor", 0.0f, 1.0f, 0.0f, "", 0, 0 },
+  { "delay_mix", "Delay Mix", 0.0f, 1.0f, 0.0f, "", 0, 0 },
+  { "delay_ms", "Delay Time", 0.0f, 1200.0f, 400.0f, "ms", 0, 0 },
+  { "delay_fb", "Delay Feedback", 0.0f, 0.9f, 0.3f, "", 0, 0 },
+  { "mod_type", "Mod Type", 0.0f, 3.0f, 0.0f, "", 4, MOD_KINDS },
+  { "mod_rate", "Mod Rate", 0.0f, 1.0f, 0.3f, "", 0, 0 },
+  { "mod_depth", "Mod Depth", 0.0f, 1.0f, 0.5f, "", 0, 0 },
+  { "mod_mix", "Mod Mix", 0.0f, 1.0f, 0.3f, "", 0, 0 },
+  { "reverb_mix", "Reverb Mix", 0.0f, 1.0f, 0.0f, "", 0, 0 },
+  { "reverb_room", "Reverb Room", 0.0f, 1.0f, 0.5f, "", 0, 0 },
+  { "fx_on", "FX On", 0.0f, 1.0f, 1.0f, "", 2, ON_OFF }
+};
+
+static const char *const FX_NAMES[FX_N] = { "GATE", "COMP", "MOD", "DELAY", "REVERB" };
+/* Two / three exposed knobs per FX page. -1 means "not used". */
+static const int FX_IDS[FX_N][3] = {
+  { P_GATE, -1, -1 },
+  { P_COMP, -1, -1 },
+  { P_MOD_TYPE, P_MOD_RATE, P_MOD_MIX },
+  { P_DELAY_MIX, P_DELAY_MS, P_DELAY_FB },
+  { P_REVERB_MIX, P_REVERB_ROOM, -1 }
+};
+static const char *const FX_LABELS[FX_N][3] = {
+  { "THRESHOLD", "", "" },
+  { "AMOUNT", "", "" },
+  { "TYPE", "RATE", "MIX" },
+  { "MIX", "TIME", "FEEDBACK" },
+  { "MIX", "ROOM", "" }
 };
 
 static const char *const HELP[] = {
-  "F1-F6", "select slot 1-6", "K1", "clear the selected slot",
-  "K2", "bypass the selected slot", "K3 / K4", "level down / up",
-  "K5", "open the media browser", "K6", "enable every slot",
-  "DATA / KNOB 1", "select a slot or a file", "KNOB 2 / VE_A", "level / chain length",
-  "RETURN", "up one folder", "MENU", "chain / browser",
-  "LEFT / RIGHT", "previous / next slot", "REC / STOP / PLAY", "reset levels / chain off / on",
-  "HOME", "this overview"
+  "MENU", "cycle TONE / SLOTS / FX / MEDIA", "F1-F3 TONE", "bass / mid / treble",
+  "F4-F6 TONE", "FX page / slots / media", "F1-F5 FX", "gate / comp / mod / delay / reverb",
+  "F6 FX", "back to the TONE page", "K1", "reset the current page",
+  "K2", "toggle FX or bypass a slot", "K3 / K4", "nudge the selected value",
+  "KNOBS 1-3", "EQ bands in TONE, FX knobs in FX", "KNOB A", "cycle pages",
+  "DATA / ENC", "adjust the selected band or knob", "LEFT / RIGHT", "move the selection",
+  "SLOTS PAGE", "F1-F6 pick a slot", "K5", "open the media browser",
+  "RETURN", "back one level / close help", "HOME", "this overview",
+  "REC / STOP / PLAY", "reset / chain off / chain on"
 };
 
 static int aget(int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -97,9 +166,14 @@ static int sget(int *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 static void sset(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 
 static void work(void);
+static void reset_levels(void);
 static void cfg_advance(void);
 static void ed_queue_status(void);
 static void ed_flush(void);
+static void fx_sync(void);
+static void set_fx_param(int id, int v);
+static void set_ui_mode(int m);
+static void cycle_page(void);
 
 /* ---- tiny string helpers (no libc) ------------------------------------------ */
 
@@ -274,7 +348,61 @@ static void set_chain(int n)
   if (n > NAM_SLOTS) n = NAM_SLOTS;
   aset(&g_chain, n);
   ui_chain_f = (float)n;
-  vibe_param_set(NAM_SLOTS * 2, (float)n);
+  vibe_param_set(P_CHAIN, (float)n);
+}
+
+/* ---- post-chain tone / effects ---------------------------------------------- */
+
+static const int FX_MIN[15] = { -180, -180, -180, -80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+static const int FX_MAX[15] = { 180, 180, 180, -10, 1000, 1000, 1200, 900, 3, 1000, 1000, 1000, 1000, 1000, 1 };
+static const int FX_SCALE[15] = { 10, 10, 10, 10, 1000, 1000, 1, 1000, 1, 1000, 1000, 1000, 1000, 1000, 1 };
+
+static int fx_index(int id) { return id >= P_FX_FIRST && id <= P_FX_LAST ? id - P_FX_FIRST : -1; }
+
+static void fx_set_raw(int id, int v)
+{
+  int k = fx_index(id);
+  if (k < 0) return;
+  if (v < FX_MIN[k]) v = FX_MIN[k];
+  if (v > FX_MAX[k]) v = FX_MAX[k];
+  aset(&g_fx[k], v);
+}
+
+static void fx_sync(void)
+{
+  nam_fx_params p;
+  p.bass = aget(&g_fx[P_EQ_BASS - P_FX_FIRST]);
+  p.mid = aget(&g_fx[P_EQ_MID - P_FX_FIRST]);
+  p.treble = aget(&g_fx[P_EQ_TREBLE - P_FX_FIRST]);
+  p.gate = aget(&g_fx[P_GATE - P_FX_FIRST]);
+  p.comp = aget(&g_fx[P_COMP - P_FX_FIRST]);
+  p.delay_mix = aget(&g_fx[P_DELAY_MIX - P_FX_FIRST]);
+  p.delay_ms = aget(&g_fx[P_DELAY_MS - P_FX_FIRST]);
+  p.delay_fb = aget(&g_fx[P_DELAY_FB - P_FX_FIRST]);
+  p.mod_type = aget(&g_fx[P_MOD_TYPE - P_FX_FIRST]);
+  p.mod_rate = aget(&g_fx[P_MOD_RATE - P_FX_FIRST]);
+  p.mod_depth = aget(&g_fx[P_MOD_DEPTH - P_FX_FIRST]);
+  p.mod_mix = aget(&g_fx[P_MOD_MIX - P_FX_FIRST]);
+  p.reverb_mix = aget(&g_fx[P_REVERB_MIX - P_FX_FIRST]);
+  p.reverb_room = aget(&g_fx[P_REVERB_ROOM - P_FX_FIRST]);
+  p.on = aget(&g_fx[P_FX_ON - P_FX_FIRST]);
+  nam_fx_prepare(&p);
+}
+
+static void set_fx_param(int id, int v)
+{
+  fx_set_raw(id, v);
+  fx_sync();
+  vibe_param_set(id, (float)aget(&g_fx[fx_index(id)]) / (float)FX_SCALE[fx_index(id)]);
+}
+
+static int param_scaled(int id, float value)
+{
+  int k = fx_index(id);
+  float s;
+  if (k < 0) return 0;
+  s = (float)FX_SCALE[k];
+  return (int)(value * s + (value >= 0.0f ? 0.5f : -0.5f));
 }
 
 static void apply_param(int id, float value)
@@ -288,8 +416,10 @@ static void apply_param(int id, float value)
   } else if (id >= NAM_SLOTS && id < NAM_SLOTS * 2) {
     int s = id - NAM_SLOTS, st = aget(&g_state[s]);
     aset(&g_state[s], ST_MAKE(ST_BANK(st), value < 0.5f));
-  } else if (id == NAM_SLOTS * 2) {
+  } else if (id == P_CHAIN) {
     set_chain((int)(value + 0.5f));
+  } else if (fx_index(id) >= 0) {
+    set_fx_param(id, param_scaled(id, value));
   }
 }
 
@@ -318,7 +448,7 @@ static void parse_lines(const char *buf, int len)
 
 static void open_browser(void)
 {
-  ui_mode = UI_BROWSER;
+  set_ui_mode(UI_BROWSER);
   cur_dir[0] = 0;
   nentries = 0;
   sel_entry = entry_top = 0;
@@ -331,7 +461,7 @@ static void up(void)
 {
   int n;
   if (ui_mode != UI_BROWSER) return;
-  if (!cur_dir[0]) { ui_mode = UI_CHAIN; scpy(status, "chain view", sizeof status); return; }
+  if (!cur_dir[0]) { set_ui_mode(UI_TONE); scpy(status, "tone page", sizeof status); return; }
   n = 0;
   while (cur_dir[n]) n++;
   while (n > 0 && cur_dir[n - 1] != '/') n--;
@@ -461,6 +591,26 @@ static void parse_loaded_file(void)
       ui_levels[i] = cfg.level[i];
     }
     set_chain(cfg.chain);
+    {
+      int id;
+      for (i = 0; i < 3; i++) fx_set_raw(P_EQ_BASS + i, param_scaled(P_EQ_BASS + i, cfg.eq[i]));
+      fx_set_raw(P_GATE, param_scaled(P_GATE, cfg.gate));
+      fx_set_raw(P_COMP, param_scaled(P_COMP, cfg.comp));
+      fx_set_raw(P_DELAY_MIX, param_scaled(P_DELAY_MIX, cfg.delay_mix));
+      fx_set_raw(P_DELAY_MS, param_scaled(P_DELAY_MS, cfg.delay_ms));
+      fx_set_raw(P_DELAY_FB, param_scaled(P_DELAY_FB, cfg.delay_fb));
+      fx_set_raw(P_MOD_TYPE, param_scaled(P_MOD_TYPE, cfg.mod_type));
+      fx_set_raw(P_MOD_RATE, param_scaled(P_MOD_RATE, cfg.mod_rate));
+      fx_set_raw(P_MOD_DEPTH, param_scaled(P_MOD_DEPTH, cfg.mod_depth));
+      fx_set_raw(P_MOD_MIX, param_scaled(P_MOD_MIX, cfg.mod_mix));
+      fx_set_raw(P_REVERB_MIX, param_scaled(P_REVERB_MIX, cfg.reverb_mix));
+      fx_set_raw(P_REVERB_ROOM, param_scaled(P_REVERB_ROOM, cfg.reverb_room));
+      fx_set_raw(P_FX_ON, cfg.fx_on ? 1 : 0);
+      fx_sync();
+      for (id = P_FX_FIRST; id <= P_FX_LAST; id++)
+        vibe_param_set(id, (float)aget(&g_fx[id - P_FX_FIRST]) / (float)FX_SCALE[id - P_FX_FIRST]);
+      nam_fx_reset();
+    }
     scpy(status, "config ", sizeof status);
     scat(status, cfg.name, sizeof status);
     scat(status, ": ", sizeof status);
@@ -653,6 +803,102 @@ static void toggle_bypass(int slot)
   status_num("slot ", slot + 1, on ? " bypassed" : " active");
 }
 
+/* ---- pages and their controls ----------------------------------------------- */
+
+static void set_ui_mode(int m)
+{
+  int i;
+  ui_mode = m;
+  if (m == UI_CHAIN) src_want = 1;
+  if (m == UI_TONE) {
+    static const char *const L[6] = { "BASS", "MID", "TREBLE", "FX", "SLOTS", "MEDIA" };
+    for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, L[i]);
+  } else if (m == UI_FX) {
+    static const char *const L[6] = { "GATE", "COMP", "MOD", "DELAY", "REV", "TONE" };
+    for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, L[i]);
+  } else if (m == UI_CHAIN) {
+    char t[8];
+    for (i = 0; i < 6; i++) {
+      char label[10];
+      scpy(label, "SLOT ", sizeof label);
+      scat(label, vg_itoa(i + 1, t), sizeof label);
+      vibe_label(VB_F1 + i, label);
+    }
+  } else {
+    for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, " ");
+  }
+}
+
+static void cycle_page(void)
+{
+  int next = ui_mode == UI_TONE ? UI_CHAIN :
+             ui_mode == UI_CHAIN ? UI_FX :
+             ui_mode == UI_FX ? UI_BROWSER : UI_TONE;
+  set_ui_mode(next);
+  if (next == UI_BROWSER) open_browser();
+  else {
+    scpy(status, next == UI_TONE ? "tone page" : next == UI_FX ? "effects page" : "chain view", sizeof status);
+    if (next == UI_CHAIN) src_want = 1;
+  }
+}
+
+static void set_band(int b, float db)
+{
+  if (b < 0 || b > 2) return;
+  set_fx_param(P_EQ_BASS + b, param_scaled(P_EQ_BASS + b, db));
+  ui_eq_f[b] = (float)aget(&g_fx[b]) / 10.0f;
+}
+
+static void set_fx_knob(int eff, int knob, float value)
+{
+  int id;
+  if (eff < 0 || eff >= FX_N || knob < 0 || knob > 2) return;
+  id = FX_IDS[eff][knob];
+  if (id < 0) return;
+  set_fx_param(id, param_scaled(id, value));
+  ui_fx_f[knob] = value;
+}
+
+static void reset_page(void)
+{
+  int i, id;
+  if (ui_mode == UI_TONE) {
+    for (i = 0; i < 3; i++) set_band(i, 0.0f);
+    scpy(status, "EQ reset", sizeof status);
+  } else if (ui_mode == UI_FX) {
+    for (i = 0; i < 3; i++) {
+      id = FX_IDS[fx_sel][i];
+      if (id >= 0) set_fx_param(id, param_scaled(id, PARAMS[id].def));
+    }
+    scpy(status, FX_NAMES[fx_sel], sizeof status);
+    scat(status, " reset", sizeof status);
+  } else {
+    reset_levels();
+  }
+}
+
+static void toggle_page_effect(void)
+{
+  int id, cur;
+  if (ui_mode == UI_TONE) {
+    id = P_FX_ON;
+  } else if (ui_mode == UI_FX) {
+    id = FX_IDS[fx_sel][0];
+    if (id < 0) return;
+  } else {
+    toggle_bypass(sel_slot);
+    return;
+  }
+  cur = aget(&g_fx[id - P_FX_FIRST]);
+  if (cur <= FX_MIN[id - P_FX_FIRST]) {
+    int k = id - P_FX_FIRST;
+    set_fx_param(id, (FX_MIN[k] + FX_MAX[k]) / 2);
+  } else
+    set_fx_param(id, FX_MIN[id - P_FX_FIRST]);
+  scpy(status, ui_mode == UI_TONE ? "FX " : FX_NAMES[fx_sel], sizeof status);
+  scat(status, cur <= FX_MIN[id - P_FX_FIRST] ? " on" : " off", sizeof status);
+}
+
 static void reset_levels(void)
 {
   for (int i = 0; i < NAM_SLOTS; i++) set_level(i, 1000);
@@ -672,6 +918,17 @@ static void enable_all(void)
 
 static void handle_focus(int id)
 {
+  if (id >= 40 && id <= 42) {
+    sel_band = id - 40;
+    scpy(status, ui_mode == UI_TONE ? "EQ band selected" : "band selected", sizeof status);
+    return;
+  }
+  if (id == 43) { set_ui_mode(UI_FX); return; }
+  if (id == 44) { set_ui_mode(UI_CHAIN); return; }
+  if (id == 45) { open_browser(); return; }
+  if (id >= 50 && id < 50 + FX_N) { fx_sel = id - 50; return; }
+  if (id >= 70 && id < 70 + FX_N) { fx_sel = id - 70; set_ui_mode(UI_FX); return; }
+  if (id == 55) { set_ui_mode(UI_TONE); return; }
   if (id >= 0 && id < NAM_SLOTS) { sel_slot = id; status_num("slot ", id + 1, " selected"); return; }
   if (id == 8) { open_browser(); return; }
   if (id == 9) { start_clear(sel_slot); return; }
@@ -680,7 +937,14 @@ static void handle_focus(int id)
 
 static void handle_value(int id)
 {
-  if (id >= 20 && id < 20 + NAM_SLOTS) {
+  if (id >= 40 && id < 43) {
+    set_band(id - 40, ui_eq_f[id - 40]);
+    scpy(status, "EQ changed", sizeof status);
+  } else if (id >= 60 && id < 63) {
+    set_fx_knob(fx_sel, id - 60, ui_fx_f[id - 60]);
+    scpy(status, FX_NAMES[fx_sel], sizeof status);
+    scat(status, " changed", sizeof status);
+  } else if (id >= 20 && id < 20 + NAM_SLOTS) {
     int slot = id - 20, v = (int)(ui_levels[slot] * 1000.0f + 0.5f);
     set_level(slot, v);
     status_num("slot ", slot + 1, " level changed");
@@ -816,46 +1080,99 @@ static void handle_editor_data(const uint8_t *b, int n)
   ed_queue_status();
 }
 
+static void nudge(int d)
+{
+  int id, cur, step;
+  if (ui_mode == UI_TONE) {
+    set_band(sel_band, ui_eq_f[sel_band] + (float)d * 0.5f);
+    status_num("band ", sel_band + 1, " changed");
+    return;
+  }
+  if (ui_mode == UI_FX) {
+    id = FX_IDS[fx_sel][0];
+    if (id < 0) return;
+    cur = aget(&g_fx[id - P_FX_FIRST]);
+    step = id == P_DELAY_MS ? 10 * FX_SCALE[id - P_FX_FIRST] :
+           id == P_GATE ? FX_SCALE[id - P_FX_FIRST] :
+           id == P_MOD_TYPE ? 1 : 50;
+    set_fx_param(id, cur + d * step);
+    scpy(status, FX_NAMES[fx_sel], sizeof status);
+    scat(status, " changed", sizeof status);
+    return;
+  }
+  set_level(sel_slot, aget(&g_level[sel_slot]) + d * 50);
+  status_num("slot ", sel_slot + 1, d > 0 ? " level up" : " level down");
+}
+
+static void move_selection(int d)
+{
+  if (ui_mode == UI_TONE) {
+    sel_band += d;
+    if (sel_band < 0) sel_band = 2;
+    if (sel_band > 2) sel_band = 0;
+    scpy(status, "EQ band selected", sizeof status);
+  } else if (ui_mode == UI_FX) {
+    fx_sel += d;
+    if (fx_sel < 0) fx_sel = FX_N - 1;
+    if (fx_sel >= FX_N) fx_sel = 0;
+    scpy(status, FX_NAMES[fx_sel], sizeof status);
+  } else move_sel(d);
+}
+
 static void handle_button(const vibe_event *e)
 {
   int id = e->id;
   if (id >= VB_F1 && id <= VB_F6) {
-    sel_slot = id - VB_F1;
-    status_num("slot ", sel_slot + 1, " selected");
+    int k = id - VB_F1;
+    if (ui_mode == UI_TONE) {
+      if (k < 3) { sel_band = k; scpy(status, "EQ band selected", sizeof status); }
+      else if (k == 3) set_ui_mode(UI_FX);
+      else if (k == 4) set_ui_mode(UI_CHAIN);
+      else open_browser();
+      return;
+    }
+    if (ui_mode == UI_FX) {
+      if (k < FX_N) fx_sel = k;
+      else set_ui_mode(UI_TONE);
+      return;
+    }
+    if (ui_mode == UI_CHAIN) {
+      sel_slot = k;
+      status_num("slot ", sel_slot + 1, " selected");
+    }
     return;
   }
   switch (id) {
-    case VB_K1: start_clear(sel_slot); break;
-    case VB_K2: toggle_bypass(sel_slot); break;
-    case VB_K3:
-      set_level(sel_slot, aget(&g_level[sel_slot]) - 50);
-      status_num("slot ", sel_slot + 1, " level down");
+    case VB_K1:
+      if (ui_mode == UI_CHAIN) start_clear(sel_slot);
+      else reset_page();
       break;
-    case VB_K4:
-      set_level(sel_slot, aget(&g_level[sel_slot]) + 50);
-      status_num("slot ", sel_slot + 1, " level up");
-      break;
+    case VB_K2: toggle_page_effect(); break;
+    case VB_K3: nudge(-1); break;
+    case VB_K4: nudge(1); break;
     case VB_K5: open_browser(); break;
     case VB_K6: enable_all(); break;
     case VB_RETURN:
       if (help) help = 0;
-      else {
-        up();
-        if (ui_mode == UI_CHAIN) scpy(status, "chain view", sizeof status);
-      }
+      else if (ui_mode == UI_BROWSER) up();
+      else set_ui_mode(UI_TONE);
       break;
     case VB_HOME: help = !help; break;
-    case VB_LEFT: move_sel(-1); break;
-    case VB_MENU:
-      if (ui_mode == UI_CHAIN) open_browser();
-      else { ui_mode = UI_CHAIN; scpy(status, "chain view", sizeof status); }
+    case VB_LEFT: move_selection(-1); break;
+    case VB_MENU: cycle_page(); break;
+    case VB_RIGHT: move_selection(1); break;
+    case VB_REC:
+      if (ui_mode == UI_CHAIN) reset_levels();
+      else reset_page();
       break;
-    case VB_RIGHT: move_sel(1); break;
-    case VB_REC: reset_levels(); break;
     case VB_STOP: aset(&g_master, 0); scpy(status, "chain stopped", sizeof status); break;
     case VB_PLAY: aset(&g_master, 1); scpy(status, "chain playing", sizeof status); break;
     case VB_ENTER:
-    case VB_DATA_PUSH: open_sel(); break;
+    case VB_DATA_PUSH:
+      if (ui_mode == UI_TONE) set_ui_mode(UI_FX);
+      else if (ui_mode == UI_FX) set_ui_mode(UI_TONE);
+      else open_sel();
+      break;
     default:
       status_num("button ", id + 1, "");
       break;
@@ -865,7 +1182,7 @@ static void handle_button(const vibe_event *e)
 void vibe_on_event(const vibe_event *e)
 {
   if (!e) return;
-  vf_enable(ui_mode == UI_CHAIN && !help);
+  vf_enable(ui_mode != UI_BROWSER && !help);
 
   if (e->type == VIBE_EV_EDITOR_DATA) {
     handle_editor_data(vibe_editor_data(), (int)e->value);
@@ -909,6 +1226,31 @@ void vibe_on_event(const vibe_event *e)
     if (!d) return;
     if (ui_mode == UI_BROWSER) {
       move_sel(d);
+    } else if (e->id == VE_A) {
+      cycle_page();
+    } else if (ui_mode == UI_TONE) {
+      if (e->id == VE_DATA) {
+        set_band(sel_band, ui_eq_f[sel_band] + (float)d * 0.5f);
+        scpy(status, "EQ changed", sizeof status);
+      } else if (e->id >= VE_1 && e->id <= VE_3) {
+        int b = e->id - VE_1;
+        set_band(b, ui_eq_f[b] + (float)d * 0.5f);
+        sel_band = b;
+        scpy(status, "EQ changed", sizeof status);
+      } else move_selection(d);
+    } else if (ui_mode == UI_FX) {
+      if (e->id == VE_DATA) {
+        move_selection(d);
+      } else if (e->id >= VE_1 && e->id <= VE_3) {
+        int k = e->id - VE_1, id = FX_IDS[fx_sel][k];
+        if (id >= 0) {
+          float step = id == P_DELAY_MS ? 10.0f : (id == P_GATE ? 1.0f : 0.05f);
+          float v = (float)aget(&g_fx[id - P_FX_FIRST]) / (float)FX_SCALE[id - P_FX_FIRST] + (float)d * step;
+          set_fx_knob(fx_sel, k, v);
+          scpy(status, FX_NAMES[fx_sel], sizeof status);
+          scat(status, " changed", sizeof status);
+        }
+      }
     } else if (e->id == VE_1 || e->id == VE_DATA) {
       move_sel(d);
     } else if (e->id == VE_A) {
@@ -962,10 +1304,158 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
     }
   }
 
+  {
+    nam_fx_coeff fc;
+    nam_fx_copy(&fc);
+    if (fc.on) nam_fx_process(out_l, n, &fc);
+  }
+
   for (i = 0; i < n; i++) out_r[i] = out_l[i];
 }
 
 /* ---- drawing ---------------------------------------------------------------- */
+
+static int fx_active(int e)
+{
+  int k = P_FX_ON - P_FX_FIRST;
+  if (!aget(&g_fx[k])) return 0;
+  if (e == FX_GATE) return aget(&g_fx[P_GATE - P_FX_FIRST]) > FX_MIN[P_GATE - P_FX_FIRST];
+  if (e == FX_COMP) return aget(&g_fx[P_COMP - P_FX_FIRST]) > 0;
+  if (e == FX_MOD) return aget(&g_fx[P_MOD_TYPE - P_FX_FIRST]) > 0;
+  if (e == FX_DELAY) return aget(&g_fx[P_DELAY_MIX - P_FX_FIRST]) > 0 && aget(&g_fx[P_DELAY_MS - P_FX_FIRST]) > 0;
+  if (e == FX_REVERB) return aget(&g_fx[P_REVERB_MIX - P_FX_FIRST]) > 0;
+  return 0;
+}
+
+static void draw_softbar(const char *const *labels)
+{
+  int i;
+  vg_rect(0, 288, 480, 32, C_PANEL);
+  for (i = 0; i < 6; i++) {
+    int x = 8 + i * 78;
+    vg_round(x, 292, 70, 24, 4, C_PANEL2);
+    vg_text(labels[i], x + 35, 298, VG_BOLD, C_ACC, VG_CENTER);
+  }
+}
+
+static void draw_tone(void)
+{
+  static const char *const BAND[3] = { "BASS", "MIDDLE", "TREBLE" };
+  static const char *const BAR[6] = { "BASS", "MID", "TREBLE", "FX", "SLOTS", "MEDIA" };
+  static const char *const FREQS[] = { "50", "100", "200", "500", "1k", "2k", "5k", "10k" };
+  static const float FHZ[8] = { 50, 100, 200, 500, 1000, 2000, 5000, 10000 };
+  char t[24];
+  float px = 20.0f, py, hz;
+  int i, b, e, x, y;
+
+  vf_begin();
+  vg_round(12, 44, 456, 80, 6, C_PANEL);
+  for (i = 0; i < 8; i++) {
+    x = 20 + (int)(440.0f * vd_log2(FHZ[i] / 40.0f) / vd_log2(300.0f));
+    vg_rect(x, 48, 1, 72, 0x28344A);
+    vg_text(FREQS[i], x, 118, VG_SMALL, C_DIM, VG_CENTER);
+  }
+  for (i = -2; i <= 2; i++) {
+    y = 84 - i * 16;
+    vg_rect(20, y, 440, 1, i == 0 ? 0x3A4A63 : 0x202B3D);
+  }
+  /* Response curve from the same coefficients the audio path uses. */
+  py = 84.0f;
+  for (i = 0; i <= 112; i++) {
+    float db, ny;
+    px = 20.0f + 440.0f * (float)i / 112.0f;
+    hz = 40.0f * vd_pow(300.0f, (float)i / 112.0f);
+    db = nam_fx_response(hz);
+    ny = 84.0f - vd_clamp(db, -20.0f, 20.0f) * 1.9f;
+    if (i) vg_line(px - 440.0f / 112.0f, py, px, ny, 2.0f, C_ACC);
+    py = ny;
+  }
+  vg_text("EQ RESPONSE", 20, 48, VG_SMALL, C_MUTED, VG_LEFT);
+
+  /* Three bipolar faders: 0 dB is the centre, +18 dB at the top. */
+  for (b = 0; b < 3; b++) {
+    int cx = 88 + b * 152, top = 142, h = 100, mid = top + h / 2;
+    float v = ui_eq_f[b];
+    int fill = (int)(v * (float)(h / 2) / 18.0f);
+    vg_round(cx - 20, top - 8, 40, h + 16, 5, b == sel_band ? C_PANEL2 : C_PANEL);
+    vg_rect(cx - 4, top, 8, h, 0x0A0E16);
+    if (fill > 0) vg_rect(cx - 4, mid - fill, 8, fill, C_ACC);
+    else if (fill < 0) vg_rect(cx - 4, mid, 8, -fill, C_BLUE);
+    vg_rect(cx - 10, mid - 1, 20, 2, C_FG);
+    vg_text(BAND[b], cx, 130, VG_BOLD, b == sel_band ? C_ACC : C_FG, VG_CENTER);
+    vg_ftoa(v, 1, t);
+    scat(t, " dB", sizeof t);
+    vg_text(t, cx, 250, VG_SMALL, C_MUTED, VG_CENTER);
+    vf_value(40 + b, cx - 20, top - 8, 40, h + 16, &ui_eq_f[b], -18.0f, 18.0f, 0.1f);
+  }
+
+  /* FX status strip: clicking a cell opens that effect's page. */
+  for (e = 0; e < FX_N; e++) {
+    int x0 = 12 + e * 92;
+    int on = fx_active(e);
+    vg_round(x0, 260, 88, 22, 4, on ? C_PANEL2 : C_PANEL);
+    vg_circle((float)(x0 + 12), 271.0f, 3.0f, on ? C_GREEN : C_DIM);
+    vg_text(FX_NAMES[e], x0 + 20, 265, VG_SMALL, on ? C_FG : C_MUTED, VG_LEFT);
+    vf_button(70 + e, x0, 260, 88, 22);
+  }
+
+  draw_softbar(BAR);
+  vg_frame(8, 292, 70, 24, 1, C_PANEL2);
+  vg_frame(86, 292, 70, 24, 1, C_PANEL2);
+  vg_frame(164, 292, 70, 24, 1, C_PANEL2);
+  vf_button(43, 242, 292, 70, 24);
+  vf_button(44, 320, 292, 70, 24);
+  vf_button(45, 398, 292, 70, 24);
+  vf_end(C_ACC);
+}
+
+static void draw_fx(void)
+{
+  static const char *const BAR[6] = { "GATE", "COMP", "MOD", "DELAY", "REV", "TONE" };
+  char t[32];
+  int e, k, id, y;
+  float v, norm;
+
+  vf_begin();
+  vg_text("EFFECTS", 16, 44, VG_BOLD, C_ACC, VG_LEFT);
+  vg_text(aget(&g_fx[P_FX_ON - P_FX_FIRST]) ? "ON" : "OFF", 464, 44, VG_SMALL,
+          aget(&g_fx[P_FX_ON - P_FX_FIRST]) ? C_GREEN : C_RED, VG_RIGHT);
+  for (e = 0; e < FX_N; e++) {
+    y = 70 + e * 38;
+    if (e == fx_sel) vg_round(12, y - 4, 180, 32, 5, C_PANEL2);
+    vg_circle(24.0f, (float)(y + 12), 3.0f, fx_active(e) ? C_GREEN : C_DIM);
+    vg_text(FX_NAMES[e], 34, y, VG_BOLD, e == fx_sel ? C_ACC : C_FG, VG_LEFT);
+    vg_text(fx_active(e) ? "ON" : "OFF", 182, y, VG_SMALL, fx_active(e) ? C_GREEN : C_MUTED, VG_RIGHT);
+    vf_button(50 + e, 12, y - 4, 180, 32);
+  }
+
+  vg_round(204, 62, 264, 192, 6, C_PANEL);
+  vg_text(FX_NAMES[fx_sel], 218, 72, VG_BOLD, C_ACC, VG_LEFT);
+  for (k = 0; k < 3; k++) {
+    id = FX_IDS[fx_sel][k];
+    if (id < 0) continue;
+    y = 104 + k * 46;
+    v = ui_fx_f[k];
+    norm = (v - PARAMS[id].min) / (PARAMS[id].max - PARAMS[id].min);
+    if (norm < 0.0f) norm = 0.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    vg_text(FX_LABELS[fx_sel][k], 218, y, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_rect(218, y + 16, 220, 10, 0x0A0E16);
+    vg_rect(218, y + 16, (int)(220.0f * norm), 10, C_ACC);
+    if (id == P_MOD_TYPE && (int)(v + 0.5f) < 4)
+      vg_text(MOD_KINDS[(int)(v + 0.5f)], 452, y, VG_SMALL, C_FG, VG_RIGHT);
+    else {
+      vg_ftoa(v, id == P_DELAY_MS ? 0 : 2, t);
+      vg_text(t, 452, y, VG_SMALL, C_FG, VG_RIGHT);
+    }
+    vf_value(60 + k, 218, y + 14, 220, 14, &ui_fx_f[k], PARAMS[id].min, PARAMS[id].max,
+             id == P_DELAY_MS ? 10.0f : (id == P_GATE || id == P_MOD_TYPE ? 1.0f : 0.01f));
+  }
+
+  draw_softbar(BAR);
+  vf_button(55, 398, 292, 70, 24);
+  vf_end(C_ACC);
+}
 
 static void draw_chain(void)
 {
@@ -1022,36 +1512,65 @@ void vibe_on_draw(uint16_t *fb)
   work();
   ed_flush();
   vg_begin(fb);
-  vf_enable(ui_mode == UI_CHAIN && !help);
-  vibe_link_page(help ? "CONTROLS" : ui_mode == UI_BROWSER ? "MEDIA" : "NAM CHAIN");
+  vf_enable(ui_mode != UI_BROWSER && !help);
+  vibe_link_page(help ? "CONTROLS" : ui_mode == UI_BROWSER ? "MEDIA" :
+                 ui_mode == UI_TONE ? "TONE" : ui_mode == UI_FX ? "FX" : "NAM CHAIN");
   for (int i = 0; i < NAM_SLOTS; i++) ui_levels[i] = (float)aget(&g_level[i]) * 0.001f;
   ui_chain_f = (float)aget(&g_chain);
 
   if (help) { vf_enable(0); vg_controls("NAM CHAIN", HELP, sizeof HELP / sizeof HELP[0] / 2); return; }
 
-  vg_clear(0x0B1220);
-  vg_text("NAM CHAIN", 16, 8, VG_BIG, 0xFF6A1A, VG_LEFT);
+  vg_clear(C_BG);
+  vg_text("NAM CHAIN", 16, 8, VG_BIG, C_ACC, VG_LEFT);
   vg_ftoa(sr, 0, t);
   scat(t, " Hz", sizeof t);
-  vg_text(t, 464, 14, VG_SMALL, 0x7B8496, VG_RIGHT);
-  vg_rect(0, 36, 480, 1, 0x374151);
+  vg_text(t, 464, 14, VG_SMALL, C_MUTED, VG_RIGHT);
+  vg_rect(0, 36, 480, 1, 0x28344A);
 
-  if (ui_mode == UI_CHAIN) {
-    vg_text("8 SERIAL SLOTS", 16, 39, VG_SMALL, 0x7B8496, VG_LEFT);
-    vg_text(aget(&g_master) ? "ON" : "OFF", 464, 39, VG_SMALL,
-            aget(&g_master) ? 0x6EE7A8 : 0xF59E8B, VG_RIGHT);
-    draw_chain();
-  } else {
-    vg_text("SLOT ", 16, 39, VG_SMALL, 0x7B8496, VG_LEFT);
-    vg_text(vg_itoa(sel_slot + 1, t), 52, 39, VG_SMALL, 0xFF6A1A, VG_LEFT);
-    vg_text(cur_dir[0] ? cur_dir : "SOURCES", 80, 39, VG_SMALL, 0xE6EAF2, VG_LEFT);
-    draw_browser();
+  for (int b = 0; b < 3; b++)
+    ui_eq_f[b] = (float)aget(&g_fx[b]) * 0.1f;
+  for (int k = 0; k < 3; k++) {
+    int id = FX_IDS[fx_sel][k];
+    ui_fx_f[k] = id >= 0 ? (float)aget(&g_fx[id - P_FX_FIRST]) / (float)FX_SCALE[id - P_FX_FIRST] : 0.0f;
   }
 
-  vg_text(status, 16, 300, VG_SMALL, 0x9CA3AF, VG_LEFT);
-  vibe_link_encoder(VE_1, "SLOT", vg_itoa(sel_slot + 1, t));
-  vibe_link_encoder(VE_2, "LEVEL", vg_ftoa(ui_levels[sel_slot], 2, t));
-  vibe_link_encoder(VE_A, "CHAIN", vg_itoa(aget(&g_chain), t));
+  if (ui_mode == UI_TONE) {
+    vg_text("TONE / EQ", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_text("POST CHAIN", 464, 39, VG_SMALL, C_DIM, VG_RIGHT);
+    draw_tone();
+    vg_text(status, 16, 278, VG_SMALL, C_MUTED, VG_LEFT);
+    vibe_link_encoder(VE_1, "BASS", vg_ftoa(ui_eq_f[0], 1, t));
+    vibe_link_encoder(VE_2, "MID", vg_ftoa(ui_eq_f[1], 1, t));
+    vibe_link_encoder(VE_3, "TREBLE", vg_ftoa(ui_eq_f[2], 1, t));
+    vibe_link_encoder(VE_A, "PAGE", "TONE");
+  } else if (ui_mode == UI_FX) {
+    vg_text("EFFECT RACK", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_text(FX_NAMES[fx_sel], 464, 39, VG_SMALL, C_ACC, VG_RIGHT);
+    draw_fx();
+    vg_text(status, 16, 278, VG_SMALL, C_MUTED, VG_LEFT);
+    for (int k = 0; k < 3; k++) {
+      int id = FX_IDS[fx_sel][k];
+      if (id >= 0) vibe_link_encoder(VE_1 + k, FX_LABELS[fx_sel][k], vg_ftoa(ui_fx_f[k], 2, t));
+    }
+    vibe_link_encoder(VE_DATA, "EFFECT", FX_NAMES[fx_sel]);
+    vibe_link_encoder(VE_A, "PAGE", "FX");
+  } else if (ui_mode == UI_CHAIN) {
+    vg_text("8 SERIAL SLOTS", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_text(aget(&g_master) ? "ON" : "OFF", 464, 39, VG_SMALL,
+            aget(&g_master) ? C_GREEN : C_RED, VG_RIGHT);
+    draw_chain();
+    vg_text(status, 16, 300, VG_SMALL, C_MUTED, VG_LEFT);
+    vibe_link_encoder(VE_1, "SLOT", vg_itoa(sel_slot + 1, t));
+    vibe_link_encoder(VE_2, "LEVEL", vg_ftoa(ui_levels[sel_slot], 2, t));
+    vibe_link_encoder(VE_A, "CHAIN", vg_itoa(aget(&g_chain), t));
+  } else {
+    vg_text("SLOT ", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_text(vg_itoa(sel_slot + 1, t), 52, 39, VG_SMALL, C_ACC, VG_LEFT);
+    vg_text(cur_dir[0] ? cur_dir : "SOURCES", 80, 39, VG_SMALL, C_FG, VG_LEFT);
+    draw_browser();
+    vg_text(status, 16, 300, VG_SMALL, C_MUTED, VG_LEFT);
+    vibe_link_encoder(VE_1, "FILE", vg_itoa(sel_entry + 1, t));
+  }
 }
 
 /* ---- init ------------------------------------------------------------------- */
@@ -1076,9 +1595,14 @@ void vibe_on_init(float sample_rate)
   aset(&g_chain, NAM_SLOTS);
   aset(&g_master, 1);
   ui_chain_f = (float)NAM_SLOTS;
+  for (int id = P_FX_FIRST; id <= P_FX_LAST; id++)
+    aset(&g_fx[id - P_FX_FIRST], param_scaled(id, PARAMS[id].def));
+  nam_fx_init(sr);
+  fx_sync();
   sel_slot = 0;
   sel_entry = entry_top = 0;
-  ui_mode = UI_CHAIN;
+  sel_band = 0;
+  fx_sel = FX_GATE;
   help = 0;
   load_state = L_IDLE;
   load_kind = LK_MODEL;
@@ -1089,20 +1613,15 @@ void vibe_on_init(float sample_rate)
   ed_pending = ed_out_len = 0;
   src_want = 1;
   list_want = 0;
-  scpy(status, "ready - K5 opens the media browser", sizeof status);
+  scpy(status, "ready - MENU cycles TONE / SLOTS / FX / MEDIA", sizeof status);
 
   vibe_params(PARAMS, sizeof PARAMS / sizeof PARAMS[0]);
-  vibe_editor_accent(0xFF6A1A);
-  vibe_label(VB_F1, "SLOT 1");
-  vibe_label(VB_F2, "SLOT 2");
-  vibe_label(VB_F3, "SLOT 3");
-  vibe_label(VB_F4, "SLOT 4");
-  vibe_label(VB_F5, "SLOT 5");
-  vibe_label(VB_F6, "SLOT 6");
-  vibe_label(VB_K1, "CLEAR");
-  vibe_label(VB_K2, "BYPASS");
-  vibe_label(VB_K3, "LVL-");
-  vibe_label(VB_K4, "LVL+");
+  vibe_editor_accent(C_ACC);
+  set_ui_mode(UI_TONE);
+  vibe_label(VB_K1, "RESET");
+  vibe_label(VB_K2, "FX/BYP");
+  vibe_label(VB_K3, "VALUE-");
+  vibe_label(VB_K4, "VALUE+");
   vibe_label(VB_K5, "MEDIA");
   vibe_label(VB_K6, "ALL ON");
   vf_mode(VF_ON_HOLD);
