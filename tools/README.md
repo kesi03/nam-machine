@@ -76,6 +76,8 @@ export TONE3000_CLIENT_ID='your-publishable-key'
 nampack login
 ```
 
+You can also pass it directly: `nampack login --client-id t3k_pub_...`.
+
 `login` prints a code and URL, waits for you to approve it, then saves a token
 to `~/.config/namchain/tone3000.json` with owner-only permissions. Tokens are
 refreshed automatically. Override the token location with `NAMCHAIN_CONFIG`.

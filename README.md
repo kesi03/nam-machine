@@ -88,7 +88,26 @@ nampack inspect plexi.namchain.zip
 nampack unpack plexi.namchain.zip --out usb/namchain/
 ```
 
-`nampack` can search TONE3000, list the files in a tone, download them, and keep a local library in sync. Set `TONE3000_SECRET_KEY` (or use `nampack login` with a publishable key), then:
+`nampack` can search TONE3000, list the files in a tone, download them, and keep a local library in sync.
+
+### TONE3000 authentication
+
+For direct API commands, create a secret key in your TONE3000 settings and set it as a Bearer credential:
+
+```sh
+export TONE3000_SECRET_KEY='t3k_cs_...'
+```
+
+Alternatively, use device login with your publishable key. `nampack login` prints a code and an activation URL, waits for you to approve it, then saves a refreshable token locally:
+
+```sh
+export TONE3000_CLIENT_ID='t3k_pub_...'
+nampack login
+```
+
+You can also pass the publishable key directly with `nampack login --client-id t3k_pub_...`. The secret key is server-only: do not commit it or embed it in firmware. See [`tools/README.md`](tools/README.md) for the full CLI reference.
+
+Then:
 
 ```sh
 nampack search --query "plexi" --format nam
