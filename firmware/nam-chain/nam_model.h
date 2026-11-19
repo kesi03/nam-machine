@@ -16,7 +16,7 @@
 #define NAM_MAX_FILMS        256
 #define NAM_MAX_FCS          320
 #define NAM_MAX_CONVS        72
-#define NAM_BANK_POOL_FLOATS (128 * 1024)  /* 512 KiB per bank */
+#define NAM_BANK_POOL_FLOATS (192 * 1024)  /* 768 KiB per bank */
 #define NAM_MAX_IR_TAPS      2048
 #define NAM_MAX_NAME         64
 

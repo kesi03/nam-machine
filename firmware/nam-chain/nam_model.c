@@ -392,7 +392,7 @@ static int parse_wavenet(const char *config, nam_desc *d)
     for (i = 0; i < nlay; i++) {
       int ok = 0;
       dil[i] = nj_int(nj_elem(dils, i), &ok);
-      if (!ok || dil[i] < 1 || dil[i] > 255) return NAM_ERR_CONFIG;
+      if (!ok || dil[i] < 1 || dil[i] > 4096) return NAM_ERR_CONFIG;
     }
 
     ks = nj_member(lc, "kernel_sizes");
@@ -414,7 +414,7 @@ static int parse_wavenet(const char *config, nam_desc *d)
     if (!parse_gating(lc, nlay, gating, secondary)) return NAM_ERR_CONFIG;
 
     for (i = 0; i < NAM_FILM_COUNT; i++) film_on |= film_active(lc, film_keys[i]);
-    if (film_on) return NAM_ERR_ARCH;
+    if (film_on) return NAM_ERR_ARCH;  /* keep ARCH */
 
     r = take_fc(&wpos, ad->input_size, ad->channels, 1, 0, &ad->rechannel_w, 0);
     if (r != NAM_OK) return r;
