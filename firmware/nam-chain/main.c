@@ -28,6 +28,7 @@ enum { UI_TONE, UI_CHAIN, UI_BROWSER, UI_FX };
 enum { L_IDLE, L_STAT, L_READ, L_APPLY, L_CLEAR };
 enum { LK_MODEL, LK_CONFIG };
 enum { UP_IDLE, UP_DATA };
+enum { SV_IDLE, SV_CREATE, SV_APPEND, SV_CLOSE, SV_WAIT };
 enum { FX_GATE, FX_COMP, FX_MOD, FX_DELAY, FX_REVERB, FX_N };
 
 /* DAW / Editor parameter ids. */
@@ -106,6 +107,18 @@ static char up_name[128];
 static uint8_t ed_out[ED_OUT_MAX];
 static int ed_out_len, ed_pending;
 
+/* Patch persistence (alternative to transient RAM uploads): save config/files
+ * to host media and optionally autoload the last saved config on startup. */
+static char slot_src_path[NAM_SLOTS][VIBE_MEDIA_PATH];
+static char cfg_path[VIBE_MEDIA_PATH];
+static char autoload_path[VIBE_MEDIA_PATH];
+static int autoload_pending;
+static int save_state = SV_IDLE, save_handle = -1, save_off, save_len;
+static int save_set_autoload, save_wait_handle;
+static char save_wish[96];
+static char save_path[VIBE_MEDIA_PATH];
+static char savebuf[4096];
+
 static const char *const ON_OFF[] = { "OFF", "ON" };
 static const char *const MOD_KINDS[] = { "OFF", "CHORUS", "FLANGER", "PHASER" };
 #define PLEVEL(n) { "slot" #n "_level", "Slot " #n " Level", 0.0f, 2.0f, 1.0f, "", 0, 0 }
@@ -174,6 +187,10 @@ static void fx_sync(void);
 static void set_fx_param(int id, int v);
 static void set_ui_mode(int m);
 static void cycle_page(void);
+static void save_begin(const char *wish, int set_autoload);
+static void save_work(void);
+static void save_fail(const char *why);
+static void try_autoload(void);
 
 /* ---- tiny string helpers (no libc) ------------------------------------------ */
 
@@ -537,6 +554,7 @@ static void start_clear(int slot)
   load_bank = 1 - ST_BANK(aget(&g_state[slot]));
   load_kind = LK_MODEL;
   cfg_active = 0;
+  slot_src_path[slot][0] = 0;
   load_state = L_CLEAR;
   status_num("clearing slot ", slot + 1, "");
   ed_queue_status();
@@ -584,11 +602,20 @@ static void parse_loaded_file(void)
       cfg_base[last] = 0;
     } else cfg_base[0] = 0;
 
+    scpy(cfg_path, load_path, sizeof cfg_path);
+    if (load_path[0]) {
+      int plen = 0;
+      scpy(autoload_path, load_path, sizeof autoload_path);
+      while (autoload_path[plen]) plen++;
+      vibe_store_write("last_cfg", autoload_path, plen);
+    }
+
     for (i = 0; i < NAM_SLOTS; i++) {
       set_level(i, (int)(cfg.level[i] * 1000.0f + 0.5f));
       aset(&g_state[i], ST_MAKE(ST_BANK(aget(&g_state[i])), cfg.on[i]));
       vibe_param_set(NAM_SLOTS + i, cfg.on[i] ? 0.0f : 1.0f);
       ui_levels[i] = cfg.level[i];
+      slot_src_path[i][0] = 0;
     }
     set_chain(cfg.chain);
     {
@@ -653,6 +680,7 @@ static void parse_loaded_file(void)
 
   scpy(g_names[load_slot], b->d.name, sizeof g_names[0]);
   if (!g_names[load_slot][0]) scpy(g_names[load_slot], load_name, sizeof g_names[0]);
+  scpy(slot_src_path[load_slot], load_path, sizeof slot_src_path[0]);
   aset(&g_state[load_slot], ST_MAKE(load_bank, 1));
   sset(&g_writing, 0);
   load_state = L_IDLE;
@@ -708,10 +736,199 @@ static void move_sel(int d)
   }
 }
 
+static int slen(const char *s)
+{
+  int n = 0;
+  if (!s) return 0;
+  while (s[n]) n++;
+  return n;
+}
+
+static int sbuf_cat(char *dst, int max, int pos, const char *s)
+{
+  if (!dst || max <= 0 || pos < 0) return 0;
+  if (pos >= max) return max;
+  if (!s) return pos;
+  while (*s && pos < max - 1) dst[pos++] = *s++;
+  dst[pos] = 0;
+  return pos;
+}
+
+static int sbuf_json(char *dst, int max, int pos, const char *s)
+{
+  if (!s) s = "";
+  pos = sbuf_cat(dst, max, pos, "\"");
+  while (*s && pos < max - 2) {
+    unsigned char c = (unsigned char)*s++;
+    if (c == '"' || c == '\\') {
+      dst[pos++] = '\\';
+      if (pos < max - 1) dst[pos++] = (char)c;
+    } else if (c < 0x20) {
+      dst[pos++] = ' ';
+    } else {
+      dst[pos++] = (char)c;
+    }
+  }
+  pos = sbuf_cat(dst, max, pos, "\"");
+  return pos;
+}
+
+static int build_config_json(char *out, int max)
+{
+  char t[32];
+  int pos = 0, i;
+  out[0] = 0;
+  pos = sbuf_cat(out, max, pos, "{\n  \"format\": \"nam-chain\",\n  \"version\": 1,\n  \"name\": ");
+  pos = sbuf_json(out, max, pos, cfg.name[0] ? cfg.name : "NAM CHAIN");
+  pos = sbuf_cat(out, max, pos, ",\n  \"chain\": ");
+  pos = sbuf_cat(out, max, pos, vg_itoa(aget(&g_chain), t));
+  pos = sbuf_cat(out, max, pos, ",\n  \"tone\": { \"bass\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_EQ_BASS - P_FX_FIRST]) * 0.1f, 2, t));
+  pos = sbuf_cat(out, max, pos, ", \"mid\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_EQ_MID - P_FX_FIRST]) * 0.1f, 2, t));
+  pos = sbuf_cat(out, max, pos, ", \"treble\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_EQ_TREBLE - P_FX_FIRST]) * 0.1f, 2, t));
+  pos = sbuf_cat(out, max, pos, " },\n  \"fx\": {\n    \"on\": ");
+  pos = sbuf_cat(out, max, pos, aget(&g_fx[P_FX_ON - P_FX_FIRST]) ? "true" : "false");
+  pos = sbuf_cat(out, max, pos, ",\n    \"gate\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_GATE - P_FX_FIRST]) * 0.1f, 1, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"comp\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_COMP - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"delay_mix\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_DELAY_MIX - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"delay_ms\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_DELAY_MS - P_FX_FIRST]), 1, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"delay_fb\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_DELAY_FB - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"mod_type\": ");
+  pos = sbuf_cat(out, max, pos, vg_itoa(aget(&g_fx[P_MOD_TYPE - P_FX_FIRST]), t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"mod_rate\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_MOD_RATE - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"mod_depth\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_MOD_DEPTH - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"mod_mix\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_MOD_MIX - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"reverb_mix\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_REVERB_MIX - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, ",\n    \"reverb_room\": ");
+  pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_fx[P_REVERB_ROOM - P_FX_FIRST]) * 0.001f, 3, t));
+  pos = sbuf_cat(out, max, pos, "\n  },\n  \"slots\": [\n");
+
+  for (i = 0; i < NAM_SLOTS; i++) {
+    int st = aget(&g_state[i]);
+    pos = sbuf_cat(out, max, pos, "    { \"file\": ");
+    pos = sbuf_json(out, max, pos, slot_src_path[i]);
+    pos = sbuf_cat(out, max, pos, ", \"level\": ");
+    pos = sbuf_cat(out, max, pos, vg_ftoa((float)aget(&g_level[i]) * 0.001f, 3, t));
+    pos = sbuf_cat(out, max, pos, ", \"on\": ");
+    pos = sbuf_cat(out, max, pos, ST_ON(st) ? "true" : "false");
+    pos = sbuf_cat(out, max, pos, " }");
+    if (i + 1 < NAM_SLOTS) pos = sbuf_cat(out, max, pos, ",");
+    pos = sbuf_cat(out, max, pos, "\n");
+  }
+  pos = sbuf_cat(out, max, pos, "  ]\n}\n");
+  return slen(out);
+}
+
+static void sanitize_save_name(const char *in, char *out, int max)
+{
+  int i = 0, j = 0, has_dot = 0;
+  if (!out || max < 1) return;
+  out[0] = 0;
+  if (!in) in = "nam-chain";
+  while (in[i] && j < max - 6) {
+    char c = in[i++];
+    if (c == '/' || c == '\\' || c == ':' || c == '"' || c == '\'' || c < 0x20) c = '_';
+    out[j++] = c;
+  }
+  out[j] = 0;
+  if (!out[0]) scpy(out, "nam-chain", max);
+  for (i = 0; out[i]; i++) if (out[i] == '.') has_dot = 1;
+  if (!has_dot || !ext_is(out, "json")) scat(out, ".json", max);
+}
+
+static void save_fail(const char *why)
+{
+  if (save_handle > 0) { vibe_media_close(save_handle, 0); save_handle = -1; }
+  save_state = SV_IDLE;
+  save_off = save_len = 0;
+  save_wait_handle = -1;
+  scpy(status, why, sizeof status);
+  log2("save failed: ", why);
+  ed_queue_status();
+}
+
+static void save_begin(const char *wish, int set_autoload)
+{
+  char name[96];
+  if (save_state != SV_IDLE) { scpy(status, "save busy", sizeof status); ed_queue_status(); return; }
+  sanitize_save_name(wish && wish[0] ? wish : "nam-chain.json", name, sizeof name);
+  save_len = build_config_json(savebuf, (int)sizeof savebuf - 1);
+  if (save_len <= 0 || save_len >= (int)sizeof savebuf - 1) { scpy(status, "config too large to save", sizeof status); ed_queue_status(); return; }
+  scpy(save_wish, name, sizeof save_wish);
+  save_path[0] = 0;
+  save_handle = -1;
+  save_off = 0;
+  save_set_autoload = set_autoload;
+  save_wait_handle = -1;
+  save_state = SV_CREATE;
+  scpy(status, "saving patch to media...", sizeof status);
+  ed_queue_status();
+}
+
+static void save_work(void)
+{
+  if (save_state == SV_IDLE) return;
+  if (save_state == SV_CREATE) {
+    int h = vibe_media_create(save_wish, save_path, (int)sizeof save_path);
+    if (h == VIBE_MEDIA_PENDING) return;
+    if (h <= 0) { save_fail("no writable media for save"); return; }
+    save_handle = h;
+    save_off = 0;
+    save_state = SV_APPEND;
+  }
+  if (save_state == SV_APPEND) {
+    while (save_off < save_len) {
+      int chunk = 1024, left = save_len - save_off;
+      int r;
+      if (chunk > left) chunk = left;
+      r = vibe_media_append(save_handle, savebuf + save_off, chunk);
+      if (r == VIBE_MEDIA_PENDING) return;
+      if (r < 0) { save_fail("save write failed"); return; }
+      save_off += chunk;
+    }
+    save_state = SV_CLOSE;
+  }
+  if (save_state == SV_CLOSE) {
+    int r = vibe_media_close(save_handle, 1);
+    if (r == VIBE_MEDIA_PENDING) return;
+    if (r < 0) { save_handle = -1; save_fail("save close failed"); return; }
+    save_wait_handle = save_handle;
+    save_handle = -1;
+    save_state = SV_WAIT;
+    scpy(status, "finalizing saved patch...", sizeof status);
+    ed_queue_status();
+  }
+}
+
+static void try_autoload(void)
+{
+  if (!autoload_pending) return;
+  if (!autoload_path[0]) { autoload_pending = 0; return; }
+  if (src_want || load_state != L_IDLE || up_state != UP_IDLE || cfg_active || save_state != SV_IDLE) return;
+  autoload_pending = 0;
+  scpy(status, "autoloading last patch...", sizeof status);
+  ed_queue_status();
+  start_load_at(autoload_path, sel_slot, LK_CONFIG);
+}
+
 static void work(void)
 {
   static char listbuf[4096];
   int r, i;
+
+  save_work();
+  try_autoload();
 
   if (src_want) {
     r = vibe_media_sources(listbuf, sizeof listbuf - 1);
@@ -781,6 +998,7 @@ static void work(void)
     if (load_state == L_CLEAR) {
       nam_bank_init(&banks[load_slot][load_bank], "");
       scpy(g_names[load_slot], "EMPTY", sizeof g_names[0]);
+      slot_src_path[load_slot][0] = 0;
       aset(&g_state[load_slot], ST_MAKE(load_bank, 0));
       load_state = L_IDLE;
       sset(&g_writing, 0);
@@ -1076,6 +1294,33 @@ static void handle_editor_data(const uint8_t *b, int n)
     return;
   }
 
+  if (cmd == 0x24) {
+    char wish[96];
+    path_from_bytes(b + 1, n - 1, wish, sizeof wish);
+    save_begin(wish[0] ? wish : "nam-chain.json", 1);
+    return;
+  }
+
+  if (cmd == 0x25) {
+    char path[VIBE_MEDIA_PATH];
+    path_from_bytes(b + 1, n - 1, path, sizeof path);
+    if (path[0]) {
+      int plen = 0;
+      scpy(autoload_path, path, sizeof autoload_path);
+      while (autoload_path[plen]) plen++;
+      vibe_store_write("last_cfg", autoload_path, plen);
+      scpy(cfg_path, path, sizeof cfg_path);
+      scpy(status, "autoload set: ", sizeof status);
+      scat(status, path, sizeof status);
+    } else {
+      autoload_path[0] = 0;
+      vibe_store_delete("last_cfg");
+      scpy(status, "autoload cleared", sizeof status);
+    }
+    ed_queue_status();
+    return;
+  }
+
   scpy(status, "unknown editor command", sizeof status);
   ed_queue_status();
 }
@@ -1196,6 +1441,25 @@ void vibe_on_event(const vibe_event *e)
       scpy(status, e->down ? "media sources changed" : "a media source went", sizeof status);
     } else if (e->id == VIBE_MEDIA_EV_READY) {
       work();
+    } else if (e->id == VIBE_MEDIA_EV_WRITTEN) {
+      if (save_state == SV_WAIT && save_wait_handle > 0 && (int)e->value == save_wait_handle) {
+        if (e->down) {
+          int plen = 0;
+          scpy(cfg_path, save_path, sizeof cfg_path);
+          scpy(autoload_path, save_path, sizeof autoload_path);
+          while (autoload_path[plen]) plen++;
+          vibe_store_write("last_cfg", autoload_path, plen);
+          scpy(status, "saved: ", sizeof status);
+          scat(status, save_path[0] ? save_path : save_wish, sizeof status);
+          log2("patch saved: ", save_path[0] ? save_path : save_wish);
+        } else {
+          scpy(status, "save failed: write not completed", sizeof status);
+        }
+        save_state = SV_IDLE;
+        save_wait_handle = -1;
+        save_set_autoload = 0;
+        ed_queue_status();
+      }
     } else if (e->id == VIBE_MEDIA_EV_DROPPED) {
       char path[VIBE_MEDIA_PATH];
       int pad = -1, x = -1, y = -1;
@@ -1209,6 +1473,16 @@ void vibe_on_event(const vibe_event *e)
   }
 
   if (e->type == VIBE_EV_PARAM) { apply_param(e->id, e->value); return; }
+  if (e->type == VIBE_EV_SAVE) {
+    int n = build_config_json(savebuf, (int)sizeof savebuf - 1);
+    if (n > 0) vibe_store_write("saved_patch", savebuf, n);
+    if (autoload_path[0]) {
+      int plen = 0;
+      while (autoload_path[plen]) plen++;
+      vibe_store_write("last_cfg", autoload_path, plen);
+    }
+    return;
+  }
 
   {
     int id = -1, r = vf_event(e, &id);
@@ -1587,6 +1861,7 @@ void vibe_on_init(float sample_rate)
       nam_bank_init(&banks[s][b], label);
     }
     scpy(g_names[s], "EMPTY", sizeof g_names[0]);
+    slot_src_path[s][0] = 0;
     aset(&g_state[s], ST_MAKE(0, 1));
     aset(&g_level[s], 1000);
     ui_levels[s] = 1.0f;
@@ -1608,11 +1883,31 @@ void vibe_on_init(float sample_rate)
   load_kind = LK_MODEL;
   cfg_active = cfg_next = cfg_failures = 0;
   cfg_base[0] = 0;
+  cfg_path[0] = 0;
+  autoload_path[0] = 0;
+  autoload_pending = 0;
   nsrc = 0;
   up_state = UP_IDLE;
   ed_pending = ed_out_len = 0;
+  save_state = SV_IDLE;
+  save_handle = -1;
+  save_off = save_len = 0;
+  save_set_autoload = 0;
+  save_wait_handle = -1;
+  save_wish[0] = 0;
+  save_path[0] = 0;
   src_want = 1;
   list_want = 0;
+  {
+    int n = vibe_store_read("last_cfg", autoload_path, (int)sizeof autoload_path - 1);
+    if (n > 0) {
+      autoload_path[n] = 0;
+      autoload_pending = autoload_path[0] ? 1 : 0;
+    } else {
+      autoload_path[0] = 0;
+      autoload_pending = 0;
+    }
+  }
   scpy(status, "ready - MENU cycles TONE / SLOTS / FX / MEDIA", sizeof status);
 
   vibe_params(PARAMS, sizeof PARAMS / sizeof PARAMS[0]);

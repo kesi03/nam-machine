@@ -62,14 +62,20 @@
     <button id="clear">CLEAR SLOT</button>
     <button id="refresh">REFRESH</button>
   </div>
-  <p id="progress">Select files to send them to the selected slot. A .json/.cfg file is a chain config; a .namchain.zip package loads all of its slots and settings.</p>
+  <p id="progress">Select files to send them to the selected slot. A .json/.cfg file is a chain config; a .namchain.zip package loads all of its slots and settings. RAM uploads are lost on power cycle; save a patch to host media for persistence.</p>
   <div class="row">
     <input type="text" id="path" placeholder="usb/models/nam-chain.json or sd/irs/cab.wav">
     <button id="load-config">LOAD CONFIG FROM MEDIA</button>
     <button id="load-model">LOAD MODEL INTO SLOT</button>
   </div>
+  <div class="row">
+    <input type="text" id="save-name" placeholder="patch name or my-rig.json">
+    <button id="save-patch">SAVE PATCH TO MEDIA</button>
+    <button id="set-autoload">SET AUTOLOAD PATH</button>
+  </div>
   <p class="lead">Media paths use a source key from the firmware's browser (<code>usb</code>, <code>sd</code>, …).
-     Config paths without a source key are relative to the config file; uploaded configs use the first media source.</p>
+     Config paths without a source key are relative to the config file; uploaded configs use the first media source.
+     Saved patches are written to writable host media (<code>VIBE FM/nam-chain/</code>) and autoloaded on startup. Slots loaded only into RAM have no file path to save, so keep model/IR files on media for a fully persistent patch.</p>
 </div>
 
 <h2>Chain</h2>
@@ -342,6 +348,18 @@
   $('refresh').addEventListener('click', refresh);
   $('load-config').addEventListener('click', () => vibe.send(msg(new Uint8Array([0x21]), pathBytes(pathIn.value))));
   $('load-model').addEventListener('click', () => vibe.send(msg(new Uint8Array([0x22, +slotSel.value]), pathBytes(pathIn.value))));
+  $('save-patch').addEventListener('click', () => {
+    const name = ($('save-name').value || 'nam-chain.json').trim();
+    progress.textContent = 'Saving patch to media...';
+    vibe.send(msg(new Uint8Array([0x24]), pathBytes(name)));
+    refresh();
+  });
+  $('set-autoload').addEventListener('click', () => {
+    const p = (pathIn.value || '').trim();
+    vibe.send(msg(new Uint8Array([0x25]), pathBytes(p)));
+    progress.textContent = p ? 'Autoload path set: ' + p : 'Autoload cleared';
+    refresh();
+  });
 
   refresh();
   setInterval(refresh, 4000);

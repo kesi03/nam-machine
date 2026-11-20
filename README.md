@@ -57,8 +57,11 @@ See [`examples/nam-chain.json`](examples/nam-chain.json). `level` is linear gain
 
 The ZIP contains a custom Editor page (`nam-chain.editor/`) with every parameter, the live slot names, and two ways to move files:
 
-- **Upload** `.nam`, `.wav`, `.json`, `.cfg` or `.namchain.zip` files from the computer. Files are sent in 2 KB messages over `window.vibe.send()` into the same 1 MB static buffer the media loader uses; a `.json`/`.cfg` file applies as a chain config, and a package uploads every model into its mapped slot and then applies the saved EQ/FX settings. No host or network access is involved.
+- **Upload** `.nam`, `.wav`, `.json`, `.cfg` or `.namchain.zip` files from the computer. Files are sent in 2 KB messages over `window.vibe.send()` into the same 1 MB static buffer the media loader uses; a `.json`/`.cfg` file applies as a chain config, and a package uploads every model into its mapped slot and then applies the saved EQ/FX settings. No host or network access is involved. Uploaded files are loaded into RAM and are **lost on power cycle or reload** unless you persist them.
 - **Load from media**: type a host media path and press **LOAD CONFIG FROM MEDIA** or **LOAD MODEL INTO SLOT**.
+- **Save patch to media** (persistent alternative): press **SAVE PATCH TO MEDIA** to write the current chain/EQ/FX state as a `nam-chain` config file on writable host media (in `VIBE FM/nam-chain/`). The saved config is remembered and automatically loaded on the next startup when media becomes available. You can also set a specific autoload config path with **SET AUTOLOAD PATH**.
+
+Saved configs store each slot's known host media file path. Slots that were loaded from media (or from a config on media) are restored from those files. Slots loaded only as RAM uploads have no persistent file path and are not embedded in the config, so for a fully persistent patch keep the `.nam`/`.wav` files on host media (for example with `nampack unpack`) and load/save the config from there. Loading a config from media also marks it as the last patch for autoload.
 
 The firmware remains fully playable from the hardware layout without the Editor page. The page only sends bytes/parameters; parsing, prewarm and bank publication stay in the control flow.
 
