@@ -1,1 +1,1 @@
-{"id":"nam-chain","name":"NAM CHAIN","version":"1.0.0","author":"naminator","description":"Chains up to 8 Neural Amp Modeler WaveNet, Linear, and IR models loaded from host media","license":"Apache-2.0","protocol":7}
+{"id":"nam-chain","name":"NAM CHAIN","version":"1.1.0","author":"naminator","description":"Chains up to 8 Neural Amp Modeler WaveNet, Linear, and IR models loaded from host media","license":"Apache-2.0","protocol":7}

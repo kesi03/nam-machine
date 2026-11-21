@@ -24,6 +24,11 @@ VIBE_PARALLEL_AUDIO
 #define ED_CHUNK 2048
 #define ED_OUT_MAX 512
 
+/* One 128-frame block at 48 kHz has 2.67 ms. A WaveNet slot costs ~13k weighted
+ * MACs/sample here, a full-length IR ~16k; two such slots fit with headroom.
+ * The 96 kHz budget is half as large because the block arrives twice as often. */
+#define DSP_BUDGET_48K 32000
+
 enum { UI_TONE, UI_CHAIN, UI_BROWSER, UI_FX };
 enum { L_IDLE, L_STAT, L_READ, L_APPLY, L_CLEAR };
 enum { LK_MODEL, LK_CONFIG };
@@ -65,8 +70,10 @@ static float sr = 48000.0f;
 static nam_bank banks[NAM_SLOTS][NAM_BANKS];
 static int g_state[NAM_SLOTS];          /* bank bit + enabled bit */
 static int g_level[NAM_SLOTS];          /* thousandths: 0..2000 */
+static int g_cost[NAM_SLOTS];            /* estimated weighted MACs/sample */
 static int g_readers[NAM_SLOTS][NAM_BANKS];
 static int g_chain = NAM_SLOTS;
+static int g_dsp_limit = NAM_SLOTS;      /* slots the audio flow may actually run */
 static int g_master = 1;
 static char g_names[NAM_SLOTS][NAM_MAX_NAME];
 static int g_writing;                   /* 0 = idle; otherwise slot * NAM_BANKS + bank + 1 */
@@ -180,6 +187,7 @@ static void sset(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 
 static void work(void);
 static void reset_levels(void);
+static void dsp_update_limit(void);
 static void cfg_advance(void);
 static void ed_queue_status(void);
 static void ed_flush(void);
@@ -366,6 +374,44 @@ static void set_chain(int n)
   aset(&g_chain, n);
   ui_chain_f = (float)n;
   vibe_param_set(P_CHAIN, (float)n);
+  dsp_update_limit();
+}
+
+static int dsp_budget(void)
+{
+  float b = (float)DSP_BUDGET_48K * 48000.0f / (sr > 0.0f ? sr : 48000.0f);
+  if (b < 8000.0f) b = 8000.0f;
+  return (int)b;
+}
+
+/* Keep the audio flow inside a real-time budget. Slots are serial, so when the
+ * estimate runs out we stop before the next slot instead of dropping random
+ * ones. The first active slot always runs, even if its own estimate is high. */
+static void dsp_update_limit(void)
+{
+  int chain = aget(&g_chain), total = 0, limit = 0, i, budget = dsp_budget();
+  for (i = 0; i < chain; i++) {
+    int st = aget(&g_state[i]);
+    int cost;
+    if (!ST_ON(st)) continue;
+    cost = aget(&g_cost[i]);
+    if (limit && total + cost > budget) break;
+    total += cost;
+    limit = i + 1;
+  }
+  if (aget(&g_dsp_limit) != limit) {
+    char t[24];
+    aset(&g_dsp_limit, limit);
+    if (limit < chain) {
+      scpy(status, "DSP limit: ", sizeof status);
+      scat(status, vg_itoa(limit, t), sizeof status);
+      scat(status, " / ", sizeof status);
+      scat(status, vg_itoa(chain, t), sizeof status);
+      scat(status, " slots", sizeof status);
+      log2("dsp guard: ", status);
+      ed_queue_status();
+    }
+  }
 }
 
 /* ---- post-chain tone / effects ---------------------------------------------- */
@@ -433,6 +479,7 @@ static void apply_param(int id, float value)
   } else if (id >= NAM_SLOTS && id < NAM_SLOTS * 2) {
     int s = id - NAM_SLOTS, st = aget(&g_state[s]);
     aset(&g_state[s], ST_MAKE(ST_BANK(st), value < 0.5f));
+    dsp_update_limit();
   } else if (id == P_CHAIN) {
     set_chain((int)(value + 0.5f));
   } else if (fx_index(id) >= 0) {
@@ -678,6 +725,8 @@ static void parse_loaded_file(void)
   r = nam_prewarm(b, (int)sr);
   if (r != NAM_OK) { fail_load("model prewarm failed"); return; }
 
+  aset(&g_cost[load_slot], nam_cost(b));
+  dsp_update_limit();
   scpy(g_names[load_slot], b->d.name, sizeof g_names[0]);
   if (!g_names[load_slot][0]) scpy(g_names[load_slot], load_name, sizeof g_names[0]);
   scpy(slot_src_path[load_slot], load_path, sizeof slot_src_path[0]);
@@ -999,7 +1048,9 @@ static void work(void)
       nam_bank_init(&banks[load_slot][load_bank], "");
       scpy(g_names[load_slot], "EMPTY", sizeof g_names[0]);
       slot_src_path[load_slot][0] = 0;
+      aset(&g_cost[load_slot], 0);
       aset(&g_state[load_slot], ST_MAKE(load_bank, 0));
+      dsp_update_limit();
       load_state = L_IDLE;
       sset(&g_writing, 0);
       status_num("slot ", load_slot + 1, " cleared");
@@ -1018,6 +1069,7 @@ static void toggle_bypass(int slot)
   int st = aget(&g_state[slot]), on = !ST_ON(st);
   aset(&g_state[slot], ST_MAKE(ST_BANK(st), on));
   vibe_param_set(NAM_SLOTS + slot, on ? 0.0f : 1.0f);
+  dsp_update_limit();
   status_num("slot ", slot + 1, on ? " bypassed" : " active");
 }
 
@@ -1131,6 +1183,7 @@ static void enable_all(void)
     vibe_param_set(NAM_SLOTS + i, 0.0f);
   }
   aset(&g_master, 1);
+  dsp_update_limit();
   scpy(status, "all slots enabled", sizeof status);
 }
 
@@ -1545,7 +1598,7 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
   int n = frames > VIBE_MAX_BLOCK ? VIBE_MAX_BLOCK : frames;
   int chain, master, s, i;
   if (n < 0) n = 0;
-  chain = aget(&g_chain);
+  chain = aget(&g_dsp_limit);
   master = aget(&g_master);
   if (chain < 0) chain = 0;
   if (chain > NAM_SLOTS) chain = NAM_SLOTS;
@@ -1782,7 +1835,7 @@ static void draw_browser(void)
 
 void vibe_on_draw(uint16_t *fb)
 {
-  char t[32];
+  char t[32], t2[24];
   work();
   ed_flush();
   vg_begin(fb);
@@ -1829,14 +1882,24 @@ void vibe_on_draw(uint16_t *fb)
     vibe_link_encoder(VE_DATA, "EFFECT", FX_NAMES[fx_sel]);
     vibe_link_encoder(VE_A, "PAGE", "FX");
   } else if (ui_mode == UI_CHAIN) {
+    int limit = aget(&g_dsp_limit);
     vg_text("8 SERIAL SLOTS", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    if (limit < aget(&g_chain)) {
+      scpy(t2, "DSP ", sizeof t2);
+      scat(t2, vg_itoa(limit, t), sizeof t2);
+      scat(t2, "/", sizeof t2);
+      scat(t2, vg_itoa(aget(&g_chain), t), sizeof t2);
+      vg_text(t2, 300, 39, VG_SMALL, C_RED, VG_LEFT);
+    } else {
+      vg_text("DSP OK", 300, 39, VG_SMALL, C_GREEN, VG_LEFT);
+    }
     vg_text(aget(&g_master) ? "ON" : "OFF", 464, 39, VG_SMALL,
             aget(&g_master) ? C_GREEN : C_RED, VG_RIGHT);
     draw_chain();
     vg_text(status, 16, 300, VG_SMALL, C_MUTED, VG_LEFT);
     vibe_link_encoder(VE_1, "SLOT", vg_itoa(sel_slot + 1, t));
     vibe_link_encoder(VE_2, "LEVEL", vg_ftoa(ui_levels[sel_slot], 2, t));
-    vibe_link_encoder(VE_A, "CHAIN", vg_itoa(aget(&g_chain), t));
+    vibe_link_encoder(VE_A, "CHAIN", vg_itoa(limit, t));
   } else {
     vg_text("SLOT ", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
     vg_text(vg_itoa(sel_slot + 1, t), 52, 39, VG_SMALL, C_ACC, VG_LEFT);

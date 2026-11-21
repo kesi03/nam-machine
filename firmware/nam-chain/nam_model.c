@@ -146,11 +146,21 @@ static int parse_act(const char *v, nam_act *a)
   return 1;
 }
 
+/* Same curve as vd_tanh(), inlined: WaveNet calls it once per layer/sample. */
+static inline float model_tanh(float x)
+{
+  float x2;
+  if (x > 3.0f) return 1.0f;
+  if (x < -3.0f) return -1.0f;
+  x2 = x * x;
+  return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
 static float apply_act(const nam_act *a, float x, int ch)
 {
   float ax, x2;
   switch (a->type) {
-    case NAM_ACT_TANH: return vd_tanh(x);
+    case NAM_ACT_TANH: return model_tanh(x);
     case NAM_ACT_HARDTANH: return vd_clamp(x, -1.0f, 1.0f);
     case NAM_ACT_FASTTANH:
       ax = vd_absf(x); x2 = x * x;
@@ -730,9 +740,30 @@ static int add_conv(nam_bank *b, int in, int out, int kernel, int dilation, int 
   c->bias = (uint8_t)(bias ? 1 : 0);
   c->w = woff;
   c->b = boff;
-  storage = 2 * c->lookback + VIBE_MAX_BLOCK;
+  /* One block plus the lookback. nam_process() copies the tail back to the
+   * head after each block, so conv_run() never needs a modulo on every tap. */
+  storage = c->lookback + VIBE_MAX_BLOCK;
   c->hist = pool_alloc(b, in * storage);
   if (!c->hist) return NAM_ERR_MEMORY;
+  /* Repack weights kernel-first so the inner loop reads contiguous memory.
+   * NAM stores them as [group][out][in][kernel]. */
+  {
+    int op = out / groups, ip = in / groups;
+    int n = groups * op * ip * kernel;
+    int g, o, i, k;
+    c->cw = pool_alloc(b, n);
+    if (!c->cw) return NAM_ERR_MEMORY;
+    for (g = 0; g < groups; g++) {
+      for (o = 0; o < op; o++) {
+        for (i = 0; i < ip; i++) {
+          for (k = 0; k < kernel; k++) {
+            c->cw[((k * groups + g) * op + o) * ip + i] =
+              b->weights[woff + ((g * op + o) * ip + i) * kernel + k];
+          }
+        }
+      }
+    }
+  }
   c->write_pos = c->lookback;
   *idx = b->nconv - 1;
   return NAM_OK;
@@ -840,7 +871,7 @@ void nam_reset_state(nam_bank *b)
   if (!b) return;
   for (c = 0; c < b->nconv; c++) {
     nam_conv_rt *cv = &b->convs[c];
-    storage = 2 * cv->lookback + VIBE_MAX_BLOCK;
+    storage = cv->lookback + VIBE_MAX_BLOCK;
     zmem(cv->hist, cv->in * storage);
     cv->write_pos = cv->lookback;
   }
@@ -857,7 +888,7 @@ void nam_reset_state(nam_bank *b)
   if (b->w1) zmem(b->w1, NAM_MAX_TMP);
   if (b->w2) zmem(b->w2, NAM_MAX_TMP);
   if (b->w3) zmem(b->w3, NAM_MAX_TMP);
-  zmem(b->ir_hist, NAM_MAX_IR_TAPS);
+  zmem(b->ir_hist, 2 * NAM_MAX_IR_TAPS);
   b->ir_pos = 0;
 }
 
@@ -869,30 +900,68 @@ static void conv_run(nam_bank *b, const nam_conv_rt *c, const float *in, float *
   float *hist = c->hist;
   int in_ch = c->in, out_ch = c->out_ch, kernel = c->kernel;
   int groups = c->groups, op = out_ch / groups, ip = in_ch / groups;
-  int storage = 2 * c->lookback + VIBE_MAX_BLOCK;
-  int wp = c->write_pos, g, o, k, i, age, hp;
+  int storage = c->lookback + VIBE_MAX_BLOCK;
+  int wp = c->write_pos, g, o, k, i, age, hp, base;
   float acc;
 
   for (i = 0; i < in_ch; i++) hist[wp * in_ch + i] = in[i];
 
-  for (g = 0; g < groups; g++) {
-    for (o = 0; o < op; o++) {
-      acc = c->bias ? w[c->b + g * op + o] : 0.0f;
-      for (k = 0; k < kernel; k++) {
+  if (groups == 1 && kernel == 1) {
+    const float *ww = c->cw;
+    base = wp * in_ch;
+    for (o = 0; o < out_ch; o++, ww += ip) {
+      acc = c->bias ? w[c->b + o] : 0.0f;
+      for (i = 0; i < ip; i++) acc += ww[i] * hist[base + i];
+      out[o] = acc;
+    }
+  } else if (c->depthwise) {
+    for (g = 0; g < groups; g++) {
+      const float *ww = c->cw + g;
+      acc = c->bias ? w[c->b + g] : 0.0f;
+      for (k = 0; k < kernel; k++, ww += groups) {
         age = c->dilation * (kernel - 1 - k);
         hp = wp - age;
         if (hp < 0) hp += storage;
-        for (i = 0; i < ip; i++) {
-          int widx = c->w + ((g * op + o) * ip + i) * kernel + k;
-          acc += w[widx] * hist[hp * in_ch + g * ip + i];
+        acc += ww[0] * hist[hp * in_ch + g];
+      }
+      out[g] = acc;
+    }
+  } else if (groups == 1) {
+    const int out_ip = out_ch * ip;
+    for (o = 0; o < out_ch; o++) {
+      acc = c->bias ? w[c->b + o] : 0.0f;
+      for (k = 0, base = o * ip; k < kernel; k++, base += out_ip) {
+        age = c->dilation * (kernel - 1 - k);
+        hp = wp - age;
+        if (hp < 0) hp += storage;
+        {
+          const float *ww = c->cw + base;
+          int hb = hp * in_ch;
+          for (i = 0; i < ip; i++) acc += ww[i] * hist[hb + i];
         }
       }
-      out[g * op + o] = acc;
+      out[o] = acc;
+    }
+  } else {
+    for (g = 0; g < groups; g++) {
+      for (o = 0; o < op; o++) {
+        acc = c->bias ? w[c->b + g * op + o] : 0.0f;
+        for (k = 0; k < kernel; k++) {
+          const float *ww = c->cw + ((k * groups + g) * op + o) * ip;
+          age = c->dilation * (kernel - 1 - k);
+          hp = wp - age;
+          if (hp < 0) hp += storage;
+          base = hp * in_ch + g * ip;
+          for (i = 0; i < ip; i++) acc += ww[i] * hist[base + i];
+        }
+        out[g * op + o] = acc;
+      }
     }
   }
 
+  /* nam_process() ends each block with nam_end_block(), which resets wp to
+   * lookback. No modulo here: within a block wp stays below storage. */
   wp++;
-  if (wp >= storage) wp = 0;
   ((nam_conv_rt *)c)->write_pos = wp;
 }
 
@@ -903,6 +972,24 @@ static void fc_run(nam_bank *b, const nam_fc_rt *f, const float *in, float *out)
   int g, o, i, widx;
   float acc;
 
+  if (groups == 1 && ip == 1) {
+    const float *ww = w + f->w;
+    const float x = in[0];
+    for (o = 0; o < f->out_ch; o++) {
+      acc = f->bias ? w[f->b + o] : 0.0f;
+      out[o] = acc + ww[o] * x;
+    }
+    return;
+  }
+  if (groups == 1) {
+    const float *ww = w + f->w;
+    for (o = 0; o < f->out_ch; o++, ww += ip) {
+      acc = f->bias ? w[f->b + o] : 0.0f;
+      for (i = 0; i < ip; i++) acc += ww[i] * in[i];
+      out[o] = acc;
+    }
+    return;
+  }
   for (g = 0; g < groups; g++) {
     for (o = 0; o < op; o++) {
       acc = f->bias ? w[f->b + g * op + o] : 0.0f;
@@ -986,28 +1073,59 @@ static void wavenet_sample(nam_bank *b, float x, float *dst)
 
 static void linear_sample(nam_bank *b, float x, float *dst)
 {
-  int len = b->ir_len, i, idx;
+  int len = b->ir_len, i, p = b->ir_pos;
+  const float *h;
   float acc = b->ir_bias;
   if (len <= 0) { *dst = x; return; }
-  b->ir_hist[b->ir_pos] = x;
-  for (i = 0; i < len; i++) {
-    idx = b->ir_pos - i;
-    while (idx < 0) idx += len;
-    acc += b->ir[i] * b->ir_hist[idx];
-  }
-  b->ir_pos++;
-  if (b->ir_pos >= len) b->ir_pos = 0;
+  b->ir_hist[p] = x;
+  b->ir_hist[p + len] = x; /* mirror: one contiguous newest-first window */
+  h = b->ir_hist + p + len;
+  for (i = 0; i < len; i++) acc += b->ir[i] * h[-i];
+  p++;
+  if (p >= len) p = 0;
+  b->ir_pos = p;
   *dst = acc;
+}
+
+/* Copy the newest lookback samples back to the start of each conv history so
+ * the next block has a contiguous, branch-free delay line. */
+static void nam_end_block(nam_bank *b)
+{
+  nam_conv_rt *cv;
+  int c, row, ch, look, wp, src;
+  for (c = 0; c < b->nconv; c++) {
+    cv = &b->convs[c];
+    look = cv->lookback;
+    wp = cv->write_pos;
+    if (look > 0) {
+      src = wp - look;
+      if (src < 0) src = 0;
+      for (row = 0; row < look; row++) {
+        const float *from = cv->hist + (src + row) * cv->in;
+        float *to = cv->hist + row * cv->in;
+        for (ch = 0; ch < cv->in; ch++) to[ch] = from[ch];
+      }
+    }
+    cv->write_pos = look;
+  }
 }
 
 void nam_process(nam_bank *b, float *buf, int frames)
 {
-  int i;
+  int i, done;
   if (!b || !buf || frames <= 0) return;
   if (b->d.kind == NAM_KIND_EMPTY) return;
-  for (i = 0; i < frames; i++) {
-    if (b->d.kind == NAM_KIND_WAVENET) wavenet_sample(b, buf[i], &buf[i]);
-    else linear_sample(b, buf[i], &buf[i]);
+  done = 0;
+  while (done < frames) {
+    int n = frames - done;
+    if (n > VIBE_MAX_BLOCK) n = VIBE_MAX_BLOCK;
+    for (i = 0; i < n; i++) {
+      float *p = buf + done + i;
+      if (b->d.kind == NAM_KIND_WAVENET) wavenet_sample(b, *p, p);
+      else linear_sample(b, *p, p);
+    }
+    nam_end_block(b);
+    done += n;
   }
 }
 
@@ -1020,7 +1138,7 @@ static void nam_cache_prewarm(nam_bank *b)
   int c, row, i;
   for (c = 0; c < b->nconv; c++) {
     nam_conv_rt *cv = &b->convs[c];
-    int storage = 2 * cv->lookback + VIBE_MAX_BLOCK;
+    int storage = cv->lookback + VIBE_MAX_BLOCK;
     int last = cv->write_pos > 0 ? cv->write_pos - 1 : storage - 1;
     for (i = 0; i < cv->in && i < NAM_MAX_CHANNELS; i++) {
       sample[i] = cv->hist[last * cv->in + i];
@@ -1051,4 +1169,46 @@ int nam_prewarm(nam_bank *b, int host_sr)
   if (b->d.kind == NAM_KIND_WAVENET) nam_cache_prewarm(b);
   else nam_reset_state(b);
   return NAM_OK;
+}
+
+int nam_cost(const nam_bank *b)
+{
+  const nam_desc *d;
+  long c = 0;
+  int a, l, i, in, out;
+
+  if (!b) return 0;
+  d = &b->d;
+  if (d->kind == NAM_KIND_LINEAR) {
+    /* An FIR is memory-bound: weight each tap heavier than a WaveNet MAC. */
+    c = (long)b->ir_len * 8;
+  } else if (d->kind == NAM_KIND_WAVENET) {
+    for (a = 0; a < d->narrays; a++) {
+      const nam_array_desc *ad = &d->arrays[a];
+      c += (long)ad->input_size * ad->channels;
+      for (l = 0; l < ad->nlayers; l++) {
+        const nam_layer_desc *ld = &ad->layers[l];
+        out = ld->gating ? 2 * ad->bottleneck : ad->bottleneck;
+        c += (long)ad->channels * out * ld->kernel;
+        c += (long)ad->condition_size * out;
+        c += out; /* gating / activation / mixin add */
+        if (ld->layer1x1) c += (long)ad->bottleneck * ad->channels;
+        else c += ad->channels; /* residual add */
+        if (ld->head1x1) c += (long)ad->bottleneck * ld->head1x1_out;
+        c += ad->head_output_size; /* head accumulator add */
+      }
+      c += (long)ad->head_output_size * ad->head_size * ad->head_kernel;
+      c += ad->head_size;
+    }
+    if (d->with_head) {
+      in = d->arrays[d->narrays - 1].head_size;
+      for (i = 0; i < d->head.n; i++) {
+        out = (i + 1 == d->head.n) ? d->head.out_ch : d->head.channels;
+        c += (long)in * out * d->head.kernels[i] + out;
+        in = out;
+      }
+    }
+  }
+  if (c > 1000000) c = 1000000;
+  return (int)c;
 }

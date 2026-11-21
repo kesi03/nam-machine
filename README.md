@@ -4,8 +4,9 @@ NAM CHAIN is a Vibe FM firmware that chains up to **8 serial slots**. Each slot 
 
 ## Features
 
-- Up to 8 processing slots applied in series.
+- Up to 8 processing slots applied in series, with a real-time DSP guard that limits how many loaded slots may actually run.
 - Supported model formats: Neural Amp Modeler `.nam` (WaveNet and Linear architectures) and mono WAV impulse responses.
+- Optimized convolution, fully-connected, FIR and activation hot paths: single-slot output is bit-identical to the original implementation while using less CPU.
 - Two static banks per slot with atomic publication: a bank is built and verified before it is swapped in, so the active bank is never left half-updated.
 - Unsupported NAM architectures are rejected rather than silently mis-rendered.
 - Parallel-audio safe: media, parsing, prewarm, and drawing never call into the audio path.
@@ -52,6 +53,12 @@ Select any `.json`/`.cfg` file in the media browser to load an entire chain. Pat
 ```
 
 See [`examples/nam-chain.json`](examples/nam-chain.json). `level` is linear gain 0..2; `on: false` bypasses the slot. `bypass: true` is accepted as the inverse of `on`. Missing `slots` entries stay empty; missing `chain` means all eight slots. The optional `tone` and `fx` objects set the post-chain EQ and effects; omitted keys keep their defaults. `mod_type` is 0 = off, 1 = chorus, 2 = flanger, 3 = phaser. All effects run **after** the NAM chain and before the output.
+
+## DSP budget and DAW input
+
+At 48 kHz, a 128-frame block leaves **2.67 ms** for audio. One typical WaveNet costs about 1.1 ms here, a full-length IR about 1.5 ms; **one WaveNet + one IR is safe**, and two WaveNets are the practical ceiling. Eight WaveNets cannot run in real time. The firmware estimates each loaded slot's cost and stops before the next slot when its budget is exceeded. The first active slot always runs; the SLOTS page shows `DSP OK` or `DSP n/m`, and the status line reports `DSP limit: n / m slots`. The saved config keeps the requested `chain`, so lowering the budget at a higher sample rate does not rewrite your patch. Reduce `chain` or bypass slots if you need a different tone, not just a different CPU limit.
+
+In Reason 14 (and other DAWs), the pinned VIBE SDK exposes the plugin's audio input as the **instrument sidechain**, not as a track insert effect. Route the guitar track into the instrument's sidechain input; with no sidechain, this firmware has no internal sound source and outputs silence. The SDK also cannot report firmware latency to the DAW, and an effect variant that sits directly on a track's own signal is not available at this SDK revision. Delay or reverb enabled in `fx` adds intentional latency after the chain.
 
 ## Editor page and uploads
 

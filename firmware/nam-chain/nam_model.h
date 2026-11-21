@@ -120,7 +120,7 @@ typedef struct {
 } nam_desc;
 
 typedef struct {
-  float *hist, *out;
+  float *hist, *cw, *out;
   uint16_t in, out_ch, kernel, dilation, lookback, groups;
   uint8_t depthwise, bias;
   uint32_t w, b;
@@ -166,7 +166,9 @@ typedef struct {
   float *layer_buf[2];
 
   float ir[NAM_MAX_IR_TAPS];
-  float ir_hist[NAM_MAX_IR_TAPS];
+  /* Mirrored ring: the same sample is written at pos and pos + ir_len so the
+   * FIR can read a contiguous, newest-first window without a modulo per tap. */
+  float ir_hist[2 * NAM_MAX_IR_TAPS];
   int ir_len, ir_pos;
   float ir_bias;
 } nam_bank;
@@ -175,6 +177,8 @@ typedef struct {
 void nam_process(nam_bank *b, float *buf, int frames);
 void nam_reset_state(nam_bank *b);
 int  nam_prewarm(nam_bank *b, int host_sr);
+/* Estimated DSP load in weighted MACs per sample. Used by the audio guard. */
+int  nam_cost(const nam_bank *b);
 
 /* Builders and finalizers used by the media loader. */
 void nam_bank_init(nam_bank *b, const char *name);
