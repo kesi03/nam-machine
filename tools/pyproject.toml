@@ -3,20 +3,20 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "namchain-nampack"
+name = "nammachine-nampack"
 version = "1.0.0"
-description = "Package NAM CHAIN model/IR/ZIP bundles for the Vibe FM firmware and Editor"
+description = "Package NAM MACHINE model/IR/ZIP bundles for the Vibe FM firmware and Editor"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
-authors = [{ name = "naminator" }]
+authors = [{ name = "nam-machine" }]
 dependencies = []
 
 [project.scripts]
 nampack = "nampack:main"
 
 [project.urls]
-Homepage = "https://github.com/kesi03/naminator"
+Homepage = "https://github.com/kesi03/nam-machine"
 
 [tool.setuptools]
 py-modules = ["nampack"]

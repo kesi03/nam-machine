@@ -30,18 +30,20 @@ jobs:
           git clone https://github.com/Vibe-FM-SDK/vibe-fm-sdk.git sdk
           git -C sdk checkout 2ac234088ee5e2da4503f380f3a167d253cc75d4
 
-      - name: Build firmware
+      - name: Build and validate firmware
         shell: bash
-        run: sh sdk/tools/build.sh ../firmware/nam-chain
+        run: sh scripts/build.sh
 
-      - name: Validate firmware
+      - name: Check Python CLI
         shell: bash
-        run: node sdk/tools/vibe-check.mjs sdk/build/nam-chain.wasm --manifest firmware/nam-chain/firmware.json --seconds 5
+        run: |
+          python -m pip install -e ./tools
+          nampack --help >/dev/null
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: nam-chain
+          name: nam-machine
           path: |
-            sdk/build/nam-chain.zip
-            sdk/build/nam-chain.wasm
+            sdk/build/nam-machine.zip
+            sdk/build/nam-machine.wasm

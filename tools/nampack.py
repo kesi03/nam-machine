@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""nampack - build and inspect NAM CHAIN packages.
+"""nampack - build and inspect NAM MACHINE packages.
 
 A package is a plain ZIP containing:
 
     manifest.json      package metadata and file hashes
-    nam-chain.json     the firmware chain config, using paths inside the ZIP
+    nam-machine.json   the firmware chain config, using paths inside the ZIP
     files/*.nam        NAM models (A1 WaveNet / Linear only)
     files/*.wav        mono IR WAVs
     README.txt         human-readable notes
 
 The Editor page can unpack a package and upload each model into its slot, then
-apply the chain/EQ/FX settings. Packages can also be unpacked onto host media,
-where the firmware's media browser loads nam-chain.json normally.
+apply the chain, EQ and built-in string settings. Packages can also be unpacked onto host media,
+where the firmware's media browser loads nam-machine.json normally. Legacy
+nam-chain.json configs and packages are still accepted.
 
 TONE3000 commands use the documented v1 REST API. A token can come from
 --token, TONE3000_TOKEN, TONE3000_ACCESS_TOKEN, TONE3000_SECRET_KEY, or from
@@ -486,23 +487,23 @@ def collect_entries(args, token: str | None) -> list[dict]:
                 next_slot += 1
             entry["slot"] = next_slot
             used_slots.add(next_slot)
-    if len(entries) > 8:
-        raise PackError(f"{len(entries)} files given, but the firmware has only 8 slots")
-    if max(e["slot"] for e in entries) > 8:
-        raise PackError("slot number above 8")
+    if len(entries) > 4:
+        raise PackError(f"{len(entries)} files given, but the firmware has only 4 slots")
+    if max(e["slot"] for e in entries) > 4:
+        raise PackError("slot number above 4")
     return entries
 
 
 def build_config(args, entries: list[dict], sources: list[dict]) -> dict:
     cfg = {
-        "format": "nam-chain",
+        "format": "nam-machine",
         "version": 1,
-        "name": args.name or "NAM Chain Package",
+        "name": args.name or "NAM Machine Package",
         "chain": args.chain or max(e["slot"] for e in entries),
     }
     if args.config:
         base = json.loads(read_text(Path(args.config).expanduser()))
-        for key in ("name", "chain", "tone", "fx"):
+        for key in ("name", "chain", "tone", "guitar"):
             if key in base:
                 cfg[key] = base[key]
         if args.name:
@@ -513,7 +514,7 @@ def build_config(args, entries: list[dict], sources: list[dict]) -> dict:
         cfg["source"] = sources[0] if len(sources) == 1 else sources
 
     slots = [
-        {"file": "", "level": 1.0, "on": False} for _ in range(8)
+        {"file": "", "level": 1.0, "on": False} for _ in range(4)
     ]
     for entry in entries:
         src = Path(entry["path"])
@@ -552,14 +553,14 @@ def build_manifest(args, cfg: dict, entries: list[dict], digests: dict[str, str]
             }
         )
     return {
-        "format": "nam-chain-package",
+        "format": "nam-machine-package",
         "version": 1,
         "name": cfg["name"],
         "chain": cfg["chain"],
-        "config": "nam-chain.json",
+        "config": "nam-machine.json",
         "files": files,
         "source": cfg.get("source"),
-        "firmware": "nam-chain",
+        "firmware": "nam-machine",
     }
 
 
@@ -589,13 +590,13 @@ def cmd_pack(args) -> None:
     compression = zipfile.ZIP_DEFLATED if args.compress else zipfile.ZIP_STORED
     with zipfile.ZipFile(out, "w", compression=compression, compresslevel=6) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
-        zf.writestr("nam-chain.json", json.dumps(cfg, indent=2) + "\n")
+        zf.writestr("nam-machine.json", json.dumps(cfg, indent=2) + "\n")
         for rel, data in payloads.items():
             zf.writestr(rel, data)
         lines = [
             cfg["name"],
             "",
-            "Open this ZIP in the NAM CHAIN Editor page, or unpack it onto host media.",
+            "Open this ZIP in the NAM MACHINE Editor page, or unpack it onto host media.",
             "",
         ]
         for entry in entries:
@@ -836,7 +837,7 @@ def cmd_inspect(args) -> None:
         print(f"package: {package}")
         print(f"format:  {manifest.get('format', 'unknown')}")
         print(f"name:    {manifest.get('name', '?')}")
-        print(f"config:  {manifest.get('config', 'nam-chain.json')}")
+        print(f"config:  {manifest.get('config', 'nam-machine.json')}")
         print("files:")
         for entry in manifest.get("files", []):
             print(
@@ -887,11 +888,11 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--name", help="rig name")
     q.add_argument("--out", required=True, help="output .namchain.zip")
     q.add_argument("--file", action="append", default=[], metavar="[SLOT=]PATH",
-                   help="local .nam/.wav; repeat up to 8 times")
+                   help="local .nam/.wav; repeat up to 4 times")
     q.add_argument("--tone", action="append", default=[], metavar="ID_OR_URL",
                    help="TONE3000 tone id or URL; repeatable")
-    q.add_argument("--config", help="base nam-chain.json for tone/fx/chain defaults")
-    q.add_argument("--chain", type=int, choices=range(1, 9), help="number of active slots")
+    q.add_argument("--config", help="base nam-machine.json (legacy nam-chain.json accepted) for EQ/string/chain defaults")
+    q.add_argument("--chain", type=int, choices=range(1, 5), help="number of active slots")
     q.add_argument("--cache", default=str(Path.home() / ".cache" / "namchain"),
                    help="download cache for TONE3000 models")
     q.add_argument("--architecture", choices=("a1", "1", "2", "custom", "all"), default="a1",

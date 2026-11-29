@@ -1,0 +1,4 @@
+#!/bin/sh
+# On Windows, python3.exe is usually the Microsoft Store stub. The real interpreter
+# is `python`; this shim lets the SDK's build.sh run unchanged.
+exec python "$@"

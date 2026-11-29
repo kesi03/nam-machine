@@ -4,7 +4,7 @@
 #include "vibe.h"
 
 /* Static-memory limits. They are compile-time on purpose: Vibe firmware has no heap. */
-#define NAM_SLOTS             8
+#define NAM_SLOTS             4
 #define NAM_BANKS             2
 #define NAM_MAX_FILE         (1024 * 1024)
 #define NAM_MAX_WEIGHTS      32768
@@ -171,6 +171,14 @@ typedef struct {
   float ir_hist[2 * NAM_MAX_IR_TAPS];
   int ir_len, ir_pos;
   float ir_bias;
+
+  /* Sample-rate conversion for models trained at a rate other than the host's.
+   * The model runs at d.sr; the host timeline is host_sr. rs_pos is the model
+   * index of the current host sample, rs_k the next model sample to produce. */
+  float host_sr;
+  float rs_pos, rs_h, rs_xprev;
+  float rs_y[8];
+  int rs_k, rs_ready;
 } nam_bank;
 
 /* Called with one loaded bank; no host calls, safe from vibe_on_audio. */

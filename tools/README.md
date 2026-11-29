@@ -1,17 +1,19 @@
 # nampack
 
-`nampack.py` builds small, self-contained **NAM CHAIN packages**. A package is a
+`nampack.py` builds small, self-contained **NAM MACHINE packages**. A package is a
 plain ZIP with:
 
 - `manifest.json` – package metadata, slot mapping and SHA-256 hashes
-- `nam-chain.json` – the firmware's normal chain config, pointing at files inside the ZIP
+- `nam-machine.json` – the firmware's normal chain config, pointing at files inside the ZIP
 - `files/*.nam` – NAM models (A1 WaveNet / Linear only)
 - `files/*.wav` – mono IR WAVs
 - `README.txt` – human-readable summary
 
-The Editor page can open the ZIP: it uploads each model straight into its
-slot, then applies the chain, EQ and FX settings. You can also `unpack` the ZIP
-onto host media and load `nam-chain.json` from the media browser as usual.
+The Editor page can open the ZIP: it clears all four slots first, uploads each
+model straight into its slot, then applies the chain, EQ and built-in string
+settings. You can also `unpack` the ZIP onto host media and load
+`nam-machine.json` from the media browser as usual. Legacy `nam-chain.json`
+packages still load.
 
 Only the Python standard library is needed (3.9+). Install the CLI from the
 repository root to get the `nampack` command:
@@ -32,13 +34,13 @@ nampack pack \
   --name "Plexi + Greenback" \
   --file 1=models/plexi.nam \
   --file 2=irs/greenback.wav \
-  --config examples/nam-chain.json \
+  --config examples/nam-machine.json \
   --out plexi.namchain.zip
 ```
 
-`--file [SLOT=]PATH` may be repeated up to eight times. Without `SLOT=`, files
+`--file [SLOT=]PATH` may be repeated up to four times. Without `SLOT=`, files
 are assigned to slots in order. `--config` optionally supplies the `chain`,
-`tone` and `fx` defaults; the generated `slots` list always comes from the
+`tone` and `guitar` defaults; the generated `slots` list always comes from the
 files you pass.
 
 Inspect or extract a package:
@@ -132,7 +134,7 @@ nampack pack \
   --name "JCM800 Rig" \
   --tone 12345 \
   --file irs/greenback.wav \
-  --config examples/nam-chain.json \
+  --config examples/nam-machine.json \
   --out jcm800.namchain.zip
 ```
 

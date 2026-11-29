@@ -31,6 +31,6 @@ not coloured; insert the package into any chain slot.
 | `vt999.namchain.zip` | Behringer VT999 Tube Distortion | VT999_cranked | [68519](https://www.tone3000.com/tones/68519) |
 
 Drop a ZIP onto the Editor page's upload control to load it into slot 1,
-or unpack it onto host media and load `nam-chain.json`.
+or unpack it onto host media and load `nam-machine.json` (legacy `nam-chain.json` still works).
 
 Models come from TONE3000; follow the license attached to each tone.

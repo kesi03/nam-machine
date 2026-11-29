@@ -560,8 +560,7 @@ int nam_parse_nam(nam_bank *b, const char *json, int len, float host_sr)
   if (!root || !nj_is_object(root)) return NAM_ERR_JSON;
 
   model_sr = gf(root, "sample_rate", 0.0f, &present);
-  if (present && model_sr > 0.0f && (model_sr < host_sr - 1.0f || model_sr > host_sr + 1.0f))
-    return NAM_ERR_RATE;
+  if (!present || model_sr <= 0.0f) model_sr = host_sr;  /* old NAMs without a rate */
 
   if (smember(root, "metadata")) {
     const char *meta = nj_member(root, "metadata");
@@ -582,7 +581,8 @@ int nam_parse_nam(nam_bank *b, const char *json, int len, float host_sr)
 
   count = nj_float_array(weights, b->weights, NAM_MAX_WEIGHTS);
   if (count != b->d.weights) return NAM_ERR_WEIGHTS;
-  b->d.sr = host_sr;
+  b->d.sr = model_sr;                    /* the model runs at its own rate */
+  b->host_sr = host_sr;                  /* nam_process() converts to/from it */
 
   if (b->d.kind == NAM_KIND_WAVENET) {
     b->d.head_scale = b->weights[count - 1];
@@ -644,13 +644,18 @@ int nam_parse_wav_ir(nam_bank *b, const uint8_t *wav, int len, float host_sr)
 
   if (!b || !wav || len < 12 || !fourcc(wav, "RIFF") || !fourcc(wav + 8, "WAVE")) return NAM_ERR_WAV;
   end = (uint64_t)rd_le(wav + 4, 4) + 8u;
-  if (end < 12 || end > (uint64_t)len) return NAM_ERR_WAV;
+  if (end < 12) return NAM_ERR_WAV;
+  /* Some exports declare a RIFF size one byte larger than the file when the
+   * final data chunk has an odd length and the pad byte is omitted. Clamp to
+   * the bytes we actually have instead of rejecting the file. */
+  if (end > (uint64_t)len) end = (uint64_t)len;
 
   pos = 12;
   while (pos + 8 <= end) {
     uint32_t size = rd_le(wav + pos + 4, 4);
     uint64_t body = pos + 8, padded = (uint64_t)size + (size & 1u);
-    if (padded > end - body) return NAM_ERR_WAV;
+    if (size > end - body) return NAM_ERR_WAV;
+    if (padded > end - body) padded = end - body;
     if (fourcc(wav + pos, "fmt ")) {
       if (have_fmt || size < 16) return NAM_ERR_WAV;
       fmt = rd_le(wav + body, 2);
@@ -692,6 +697,28 @@ int nam_parse_wav_ir(nam_bank *b, const uint8_t *wav, int len, float host_sr)
     v1 = wav_sample(wav + data_pos + (uint64_t)s1 * align, (int)fmt, (int)bits);
     b->ir[i] = v0 + (v1 - v0) * frac;
   }
+  /* Many cabinet IRs begin with inaudible silence. Dropping that lead-in
+   * removes avoidable latency without changing the tone. */
+  {
+    float peak = 0.0f;
+    int skip = 0, keep;
+    for (i = 0; i < out; i++) {
+      float a = b->ir[i] >= 0.0f ? b->ir[i] : -b->ir[i];
+      if (a > peak) peak = a;
+    }
+    if (peak > 1.0e-6f) {
+      while (skip < out) {
+        float a = b->ir[skip] >= 0.0f ? b->ir[skip] : -b->ir[skip];
+        if (a > peak * 0.01f) break;
+        skip++;
+      }
+      if (skip > 0 && skip < out) {
+        keep = out - skip;
+        for (i = 0; i < keep; i++) b->ir[i] = b->ir[skip + i];
+        out = keep;
+      }
+    }
+  }
   for (i = 0; i < out / 2; i++) {
     float t = b->ir[i];
     b->ir[i] = b->ir[out - 1 - i];
@@ -701,7 +728,8 @@ int nam_parse_wav_ir(nam_bank *b, const uint8_t *wav, int len, float host_sr)
   b->d.kind = NAM_KIND_LINEAR;
   b->d.in_ch = 1;
   b->d.out_ch = 1;
-  b->d.sr = host_sr;
+  b->d.sr = host_sr;                     /* IRs are resampled once, here */
+  b->host_sr = host_sr;
   b->d.bias = 0;
   b->d.weights = 0;
   b->d.prewarm = out;
@@ -890,6 +918,12 @@ void nam_reset_state(nam_bank *b)
   if (b->w3) zmem(b->w3, NAM_MAX_TMP);
   zmem(b->ir_hist, 2 * NAM_MAX_IR_TAPS);
   b->ir_pos = 0;
+  zmem(b->rs_y, 8);
+  b->rs_pos = 0.0f;
+  b->rs_h = 0.0f;
+  b->rs_xprev = 0.0f;
+  b->rs_k = 0;
+  b->rs_ready = 0;
 }
 
 /* ---- DSP ------------------------------------------------------------------- */
@@ -902,9 +936,16 @@ static void conv_run(nam_bank *b, const nam_conv_rt *c, const float *in, float *
   int groups = c->groups, op = out_ch / groups, ip = in_ch / groups;
   int storage = c->lookback + VIBE_MAX_BLOCK;
   int wp = c->write_pos, g, o, k, i, age, hp, base;
+  int hpv[64];  /* tap positions depend only on k, not on the channel */
   float acc;
 
   for (i = 0; i < in_ch; i++) hist[wp * in_ch + i] = in[i];
+  for (k = 0; k < kernel; k++) {
+    age = c->dilation * (kernel - 1 - k);
+    hp = wp - age;
+    if (hp < 0) hp += storage;
+    hpv[k] = hp;
+  }
 
   if (groups == 1 && kernel == 1) {
     const float *ww = c->cw;
@@ -918,12 +959,8 @@ static void conv_run(nam_bank *b, const nam_conv_rt *c, const float *in, float *
     for (g = 0; g < groups; g++) {
       const float *ww = c->cw + g;
       acc = c->bias ? w[c->b + g] : 0.0f;
-      for (k = 0; k < kernel; k++, ww += groups) {
-        age = c->dilation * (kernel - 1 - k);
-        hp = wp - age;
-        if (hp < 0) hp += storage;
-        acc += ww[0] * hist[hp * in_ch + g];
-      }
+      for (k = 0; k < kernel; k++, ww += groups)
+        acc += ww[0] * hist[hpv[k] * in_ch + g];
       out[g] = acc;
     }
   } else if (groups == 1) {
@@ -931,14 +968,9 @@ static void conv_run(nam_bank *b, const nam_conv_rt *c, const float *in, float *
     for (o = 0; o < out_ch; o++) {
       acc = c->bias ? w[c->b + o] : 0.0f;
       for (k = 0, base = o * ip; k < kernel; k++, base += out_ip) {
-        age = c->dilation * (kernel - 1 - k);
-        hp = wp - age;
-        if (hp < 0) hp += storage;
-        {
-          const float *ww = c->cw + base;
-          int hb = hp * in_ch;
-          for (i = 0; i < ip; i++) acc += ww[i] * hist[hb + i];
-        }
+        const float *ww = c->cw + base;
+        int hb = hpv[k] * in_ch;
+        for (i = 0; i < ip; i++) acc += ww[i] * hist[hb + i];
       }
       out[o] = acc;
     }
@@ -948,10 +980,7 @@ static void conv_run(nam_bank *b, const nam_conv_rt *c, const float *in, float *
         acc = c->bias ? w[c->b + g * op + o] : 0.0f;
         for (k = 0; k < kernel; k++) {
           const float *ww = c->cw + ((k * groups + g) * op + o) * ip;
-          age = c->dilation * (kernel - 1 - k);
-          hp = wp - age;
-          if (hp < 0) hp += storage;
-          base = hp * in_ch + g * ip;
+          base = hpv[k] * in_ch + g * ip;
           for (i = 0; i < ip; i++) acc += ww[i] * hist[base + i];
         }
         out[g * op + o] = acc;
@@ -1110,11 +1139,65 @@ static void nam_end_block(nam_bank *b)
   }
 }
 
+/* Run the model at its own rate while the host consumes samples at host_sr.
+ * Model input is interpolated from the last two host samples; model output is
+ * interpolated back onto the host timeline. A ratio near 1 needs no extra
+ * buffer beyond eight recent model outputs. */
+static void nam_process_resampled(nam_bank *b, float *buf, int frames)
+{
+  float ratio = b->d.sr / b->host_sr, xprev, x;
+  int i, since_end = 0;
+  if (!b->rs_ready) {
+    zmem(b->rs_y, 8);
+    b->rs_pos = 0.0f;
+    b->rs_h = 0.0f;
+    b->rs_xprev = 0.0f;
+    b->rs_k = 0;
+    b->rs_ready = 1;
+  }
+  xprev = b->rs_xprev;
+  for (i = 0; i < frames; i++) {
+    float *p = buf + i;
+    int need, f;
+    float frac, y0, y1;
+    x = *p;
+    need = (int)b->rs_pos + 1;
+    while (b->rs_k <= need) {
+      float h = (float)b->rs_k / ratio;
+      float t = h - (b->rs_h - 1.0f), xm, y;
+      if (t < 0.0f) t = 0.0f;
+      if (t > 1.0f) t = 1.0f;
+      xm = xprev + (x - xprev) * t;
+      if (b->d.kind == NAM_KIND_WAVENET) wavenet_sample(b, xm, &y);
+      else linear_sample(b, xm, &y);
+      b->rs_y[b->rs_k & 7] = y;
+      b->rs_k++;
+      /* Reset the delay lines only when the 256-frame history window is full,
+       * not every 32 model samples: the copy costs more than the resampling. */
+      if (++since_end >= VIBE_MAX_BLOCK) { nam_end_block(b); since_end = 0; }
+    }
+    f = (int)b->rs_pos;
+    frac = b->rs_pos - f;
+    y0 = b->rs_y[f & 7];
+    y1 = b->rs_y[(f + 1) & 7];
+    *p = y0 + (y1 - y0) * frac;
+    b->rs_pos += ratio;
+    b->rs_h += 1.0f;
+    xprev = x;
+  }
+  b->rs_xprev = xprev;
+  nam_end_block(b);
+}
+
 void nam_process(nam_bank *b, float *buf, int frames)
 {
   int i, done;
   if (!b || !buf || frames <= 0) return;
   if (b->d.kind == NAM_KIND_EMPTY) return;
+  if (b->host_sr > 0.0f && (b->d.sr > b->host_sr + 1.0f || b->d.sr < b->host_sr - 1.0f)) {
+    nam_process_resampled(b, buf, frames);
+    return;
+  }
   done = 0;
   while (done < frames) {
     int n = frames - done;
