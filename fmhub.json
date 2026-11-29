@@ -1,0 +1,11 @@
+{
+  "what": "A guitar amp and IR modelling chain for VIBE FM: playable Karplus-Strong strings feed up to four serial NAM model or WAV impulse-response slots, a seven-pedal FX board and a three-band tone control.",
+  "author": "Kester Simm",
+  "kinds": [
+    "other"
+  ],
+  "cheat": "https://github.com/kesi03/nam-machine/blob/master/nam-machine.cheat.html",
+  "image": "docs/card.png",
+  "color": "#26A69A",
+  "sounds": "licensed: TONE3000 example model and IR packages under each tone's own licence; no models or IRs are bundled with the firmware, which synthesises its own Karplus-Strong source"
+}
