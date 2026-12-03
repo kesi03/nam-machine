@@ -15,6 +15,7 @@ static void cfg_init(nam_chain_cfg *cfg)
   cfg->slots = 0;
   cfg->eq[0] = cfg->eq[1] = cfg->eq[2] = 0.0f;
   cfg->eq_on = 1;
+  cfg->has_eq = 0;
   cfg->guitar_type = 0;
   cfg->guitar_pick = 1;
   cfg->guitar_style = 0;
@@ -93,6 +94,10 @@ static void read_eq(const char *obj, nam_chain_cfg *cfg)
   const char *t = nj_member(obj, "tone");
   int has_tone = t && nj_is_object(t);
   if (!has_tone) t = obj;
+  if (nj_member(t, "bass")) cfg->has_eq |= NAM_CFG_EQ_BASS;
+  if (nj_member(t, "mid")) cfg->has_eq |= NAM_CFG_EQ_MID;
+  if (nj_member(t, "treble")) cfg->has_eq |= NAM_CFG_EQ_TREBLE;
+  if (has_tone && nj_member(t, "on")) cfg->has_eq |= NAM_CFG_EQ_ON;
   cfg->eq[0] = get_num(t, "bass", cfg->eq[0], -18.0f, 18.0f);
   cfg->eq[1] = get_num(t, "mid", cfg->eq[1], -18.0f, 18.0f);
   cfg->eq[2] = get_num(t, "treble", cfg->eq[2], -18.0f, 18.0f);
@@ -121,7 +126,7 @@ static int choice_value_ok(const char *obj, const char *key,
                            const char *const *names, int n, int def, int *ok)
 {
   const char *v = obj ? nj_member(obj, key) : 0;
-  char s[20];
+  char s[32];
   int i, valid;
   *ok = 0;
   if (!v) return def;
@@ -316,6 +321,30 @@ static void read_guitar(const char *obj, nam_chain_cfg *cfg)
   cfg->fx[NAM_RIG_BODY_MIX] = (int)(cfg->body_mix * 1000.0f + 0.5f);
 }
 
+static int fx_clamp(int i, int n)
+{
+  static const int MIN[NAM_RIG_COUNT] = {
+    0, -600, 0, -360, 10, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0,
+    0, 0, 20, 0, 0, 0, 0, 0,
+    0, 0, 0, 100, 700, 100000, 800000, 1000, 20000, 0, 0, 0,
+    0, 0, 50, 0, 0, 0, 0,
+    /* 1.10: tremolo, chorus, flanger, octaver. */
+    0, 0, 100, 0, 0, 0, 100, 0, 0, 0, 50, 0, 0, 0, 0, 0
+  };
+  static const int MAX[NAM_RIG_COUNT] = {
+    1, 0, 1, 0, 100, 1, 1000, 1000, 1, 1000, 900, 600, 2, 1, 1000, 1000, 1000,
+    1, 1, 600, 900, 1000, 1, 2, 1000,
+    5, 2, 3, 10000, 12000, 7000000, 12000000, 200000, 1000000, 500000, 1000, 1000,
+    1, 3, 10000, 1000, 1000, 1000, 1,
+    1, 1000, 12000, 2, 1, 1000, 5000, 1000, 1, 1000, 8000, 1000,
+    1, 1000, 1000, 1000
+  };
+  if (i < 0 || i >= NAM_RIG_COUNT) return 0;
+  if (n < MIN[i]) return MIN[i];
+  if (n > MAX[i]) return MAX[i];
+  return n;
+}
+
 /* New configs store one flat "fx" object. Older nested objects such as
  * {"fx":{"gate":{"threshold":...}}} are deliberately ignored: their keys do
  * not match these names, so the power-up defaults stay in force. */
@@ -327,12 +356,35 @@ static void read_fx(const char *obj, nam_chain_cfg *cfg)
     "delay_feedback", "delay_time", "delay_preset", "reverb_on", "reverb_room",
     "reverb_damp", "reverb_mix",
     "echo_on", "echo_mode", "echo_time", "echo_feedback", "echo_mix",
-    "body_on", "body_type", "body_mix"
+    "body_on", "body_type", "body_mix",
+    "wah_mode", "wah_voicing", "wah_shape", "wah_speed", "wah_res",
+    "wah_low", "wah_high", "wah_attack", "wah_release", "wah_hold",
+    "wah_drive", "wah_mix",
+    "leslie_on", "leslie_speed", "leslie_ramp", "leslie_balance",
+    "leslie_depth", "leslie_drive", "low_cpu",
+    "tremolo_on", "tremolo_depth", "tremolo_rate", "tremolo_shape",
+    "chorus_on", "chorus_mix", "chorus_rate", "chorus_depth",
+    "flanger_on", "flanger_mix", "flanger_rate", "flanger_depth",
+    "octave_on", "octave_sub", "octave_up", "octave_mix"
   };
   static const int SCALE[NAM_RIG_COUNT] = {
     1, 10, 1, 10, 10, 1, 1000, 1000, 1, 1000, 1000, 1, 1, 1, 1000, 1000, 1000,
-    1, 1, 1, 1000, 1000, 1, 1, 1000
+    1, 1, 1, 1000, 1000, 1, 1, 1000,
+    1, 1, 1, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+    1, 1, 1000, 1000, 1000, 1000, 1,
+    1, 1000, 1000, 1, 1, 1000, 1000, 1000, 1, 1000, 1000, 1000,
+    1, 1000, 1000, 1000
   };
+  static const char *const WAH_MODES[] = {
+    "off", "sweep", "envelope", "touch", "talk", "pedal"
+  };
+  static const char *const WAH_VOICINGS[] = { "crybaby", "vox", "bass" };
+  static const char *const WAH_SHAPES[] = {
+    "sine", "triangle", "saw", "square"
+  };
+  static const char *const TREMOLO_SHAPES[] = { "sine", "triangle", "square" };
+  static const char *const LESLIE_SPEEDS[] = { "stop", "slow", "medium", "fast" };
+  static const char *const ON_OFF[] = { "off", "on" };
   const char *fx = nj_member(obj, "fx");
   int i;
 
@@ -347,29 +399,43 @@ static void read_fx(const char *obj, nam_chain_cfg *cfg)
       if (ok) cfg->has_fx |= NAM_CFG_FX_BIT(i);
       continue;
     }
-    if (i == NAM_RIG_ECHO_MODE && nj_is_string(v)) {
-      static const char *const MODES[] = { "analogue", "tape" };
-      cfg->fx[i] = choice_value_ok(fx, KEYS[i], MODES, 2, cfg->fx[i], &ok);
-      if (ok) cfg->has_fx |= NAM_CFG_FX_BIT(i);
-      continue;
-    }
-    if (i == NAM_RIG_BODY_TYPE && nj_is_string(v)) {
-      static const char *const TYPES[] = { "electric", "semi-hollow", "semihollow", "acoustic" };
-      int k = choice_value_ok(fx, KEYS[i], TYPES, 4, cfg->fx[i], &ok);
-      if (k == 2) k = NAM_BODY_SEMI_HOLLOW;
-      else if (k == 3) k = NAM_BODY_ACOUSTIC;
-      cfg->fx[i] = k;
-      if (ok) cfg->has_fx |= NAM_CFG_FX_BIT(i);
-      continue;
+    if (nj_is_string(v)) {
+      const char *const *names = 0;
+      int nn = 0;
+      if (i == NAM_RIG_ECHO_MODE) { names = (const char *const[]){ "analogue", "tape" }; nn = 2; }
+      else if (i == NAM_RIG_WAH_MODE) { names = WAH_MODES; nn = 6; }
+      else if (i == NAM_RIG_WAH_VOICING) { names = WAH_VOICINGS; nn = 3; }
+      else if (i == NAM_RIG_WAH_SHAPE) { names = WAH_SHAPES; nn = 4; }
+      else if (i == NAM_RIG_TREMOLO_SHAPE) { names = TREMOLO_SHAPES; nn = 3; }
+      else if (i == NAM_RIG_LESLIE_SPEED) { names = LESLIE_SPEEDS; nn = 4; }
+      else if (i == NAM_FX_GATE_ON || i == NAM_FX_COMP_ON ||
+               i == NAM_FX_WAH_ON || i == NAM_FX_DELAY_ON ||
+               i == NAM_FX_REVERB_ON || i == NAM_RIG_ECHO_ON ||
+               i == NAM_RIG_BODY_ON || i == NAM_RIG_LESLIE_ON ||
+               i == NAM_RIG_LOW_CPU || i == NAM_RIG_TREMOLO_ON ||
+               i == NAM_RIG_CHORUS_ON || i == NAM_RIG_FLANGER_ON ||
+               i == NAM_RIG_OCTAVE_ON) { names = ON_OFF; nn = 2; }
+      if (names) {
+        cfg->fx[i] = choice_value_ok(fx, KEYS[i], names, nn, cfg->fx[i], &ok);
+        if (ok) cfg->has_fx |= NAM_CFG_FX_BIT(i);
+        continue;
+      }
+      if (i == NAM_RIG_BODY_TYPE) {
+        static const char *const TYPES[] = {
+          "electric", "semi-hollow", "semihollow", "acoustic"
+        };
+        int k = choice_value_ok(fx, KEYS[i], TYPES, 4, cfg->fx[i], &ok);
+        if (k == 2) k = NAM_BODY_SEMI_HOLLOW;
+        else if (k == 3) k = NAM_BODY_ACOUSTIC;
+        cfg->fx[i] = k;
+        if (ok) cfg->has_fx |= NAM_CFG_FX_BIT(i);
+        continue;
+      }
     }
     f = nj_num(v, &ok);
     if (!ok) continue;
     n = (int)(f * (float)SCALE[i] + (f >= 0.0f ? 0.5f : -0.5f));
-    if (i == NAM_RIG_BODY_TYPE) {
-      if (n < 0) n = 0;
-      if (n > NAM_BODY_ACOUSTIC) n = NAM_BODY_ACOUSTIC;
-    }
-    cfg->fx[i] = n;
+    cfg->fx[i] = fx_clamp(i, n);
     cfg->has_fx |= NAM_CFG_FX_BIT(i);
   }
   cfg->body_on = cfg->fx[NAM_RIG_BODY_ON] ? 1 : 0;
@@ -383,7 +449,11 @@ static int read_style(const char *root, int def)
 {
   static const char *const NAMES[] = {
     "custom", "clean", "blues", "rock", "jazz", "funk",
-    "country", "metal", "acoustic"
+    "country", "metal", "acoustic",
+    "jazz double bass", "rockabilly double bass",
+    "memphis electric bass", "motown electric bass",
+    "rock bass", "funk bass", "acoustic guitar", "electric guitar",
+    "jazz solo octave", "double bass octave"
   };
   const char *v = nj_member(root, "style");
   if (!v) v = nj_member(root, "style_preset");

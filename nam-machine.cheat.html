@@ -24,8 +24,10 @@ code { background: #2a221c; padding: .1rem .35rem; border-radius: 4px; }
 <body>
 <main>
   <h1>NAM-MACHINE</h1>
-  <p class="meta">VIBE FM firmware v1.8.1 - control sheet by Kester Simm</p>
-  <p>A guitar amp and IR modelling chain for VIBE FM: playable Karplus-Strong strings feed up to four serial NAM model or WAV impulse-response slots, a seven-pedal FX board and a three-band tone control.</p>
+  <p class="meta">VIBE FM firmware v1.10.0 - control sheet by Kester Simm</p>
+  <p>A guitar amp and IR modelling chain for VIBE FM: playable Karplus-Strong strings feed up to four serial NAM model or WAV impulse-response slots, a twelve-effect engine with full wah, Tremolo, Chorus, Flanger, a mono Octaver and an optional stereo Leslie, plus a three-band tone control. The device FX page keeps its eight visible pedals; the CUSTOM Editor exposes all twelve.</p>
+  <p>The Editor's Style button grid above Instrument offers all 19 choices: the nine legacy styles and ten instrument-first presets - Jazz / Rockabilly Double Bass, Memphis / Motown / Rock / Funk Electric Bass, Acoustic Guitar, Electric Guitar, Jazz Solo Octave and Double Bass Octave. Instrument presets set a character EQ (basses get <code>+18 / -9 / -14 dB</code>, and selecting Bass or Upright Bass applies the same EQ), while legacy styles leave EQ alone; explicit <code>tone</code> keys win. Upright uses a body / fingerboard microphone voice with thicker, longer, less tinny strings; electric bass keeps its magnetic pickup and adds a third unison with more low-end weight. Bass presets switch Delay and Echo off. Jazz Solo Octave adds a clean upper octave, Double Bass Octave adds a sub octave, and the four new pedals stay off unless a preset or config turns them on. No preset replaces the NAM/IR slots, full wah, Leslie or Low CPU.</p>
+  <p><strong>PRESETS is the default page.</strong> The DATA wheel steps through all 19 styles and wraps around; F2 / F4 or K3 / K4 step one preset, ENTER / DATA push opens TONE and RETURN stays on the list. FOCUS is disabled there so DATA always browses presets.</p>
   <table>
     <thead><tr><th scope="col">Control</th><th scope="col">What it does</th></tr></thead>
     <tbody>
@@ -33,14 +35,15 @@ code { background: #2a221c; padding: .1rem .35rem; border-radius: 4px; }
       <tr><th scope="row">F4</th><td>Toggle EQ on / off | Select brightness | Select slot 4 | Select Delay</td></tr>
       <tr><th scope="row">F5</th><td>Open SOURCE page | Select output level | Back to TONE | Select Reverb</td></tr>
       <tr><th scope="row">F6</th><td>Open media browser | Open SLOTS page | Open media browser | Select Echo / Panic with K6</td></tr>
-      <tr><th scope="row">K1</th><td>Reset EQ bands | Reset string settings | Clear selected slot | Select Body pedal</td></tr>
+      <tr><th scope="row">K1</th><td>Reset EQ bands | Reset string settings | Clear selected slot | Cycle Body / Leslie pedal</td></tr>
       <tr><th scope="row">K2</th><td>Toggle EQ on / off | Cycle string type | Bypass / unbypass slot | Next delay preset</td></tr>
       <tr><th scope="row">K3 / K4</th><td>Lower / raise selected band | Lower / raise selected value | Lower / raise slot level | Lower / raise selected control</td></tr>
       <tr><th scope="row">Encoders 1-3</th><td>Bass / mid / treble | Type / pick / damping (F6 = style) | Slot / level / chain | Selected pedal controls</td></tr>
       <tr><th scope="row">Encoder A</th><td>Cycle pages | Cycle pages | Cycle pages | Cycle pages</td></tr>
     </tbody>
   </table>
-  <p>Every on-screen value is reachable with <code>DATA + ENTER</code> (FOCUS).
+  <p>K6 on the FX page is <code>PANIC</code>: it switches all twelve effects off, including Leslie, Tremolo, Chorus, Flanger and Octaver, without changing EQ or the NAM/IR slots. <code>LOW CPU</code> uses the lean wah path and bypasses the Leslie completely.</p>
+  <p>Every on-screen value on the TONE, SOURCE, SLOTS and FX pages is reachable with <code>DATA + ENTER</code> (FOCUS).
   <code>HOME</code> shows the controls overview. Drop the <code>.zip</code> onto the
   VIBE FM VST window to install.</p>
 </main>

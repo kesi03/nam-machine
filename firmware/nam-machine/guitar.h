@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * nam-machine built-in source. A picked-string, finger-style bass or slap
- * upright exciter feeds a small Karplus-Strong delay line per string. Upright
- * notes can also trigger a short wooden body knock (fingerboard slap) before
- * the pickup taps. The output is read through three virtual pickup taps along
+ * upright exciter feeds a small Karplus-Strong delay line per string. Electric
+ * Bass layers three slightly detuned unisons; the other instruments use two.
+ * Upright notes can also trigger a short wooden body knock (fingerboard slap), and the
+ * upright voice is coloured as a body / fingerboard microphone rather than a
+ * magnetic pickup. The output is read through three virtual pickup taps along
  * that same delay line, before the signal reaches the NAM/IR chain. No heap,
  * no libc, no host calls.
  *

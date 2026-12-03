@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * A deliberately small Karplus-Strong source for guitar, bass, 12-string,
- * mandolin and a short rockabilly upright bass. Normal bass is transposed an
- * octave below the played keys; Slap adds a percussive snap to both basses.
- * Upright notes can also trigger a very short filtered-noise body knock through
- * three low resonators (90 / 180 / 350 Hz) before the pickup taps.
+ * mandolin and a deep rockabilly upright bass. Normal bass is transposed an
+ * octave below the played keys; both basses use darker, thicker loops with a
+ * long pitch-scaled release so low notes ring instead of sounding clipped short.
+ * Electric bass layers three slightly detuned unisons into one static delay-line
+ * bank for a fuller, more-string-like low end without adding subharmonics.
+ * Slap adds a percussive snap to both basses. Upright notes can also trigger a
+ * short filtered-noise body knock through three low resonators (90 / 180 / 350 Hz)
+ * before the pickup taps. Upright is voiced as a body / fingerboard microphone;
+ * electric bass keeps a magnetic pickup voice.
  * The mixing output is read from three pickup taps along the same delay line
  * (bridge / middle / neck), coloured by a tiny four-mode body resonator and a
  * resonant pickup voice (single coil / P90 / humbucker / hot humbucker), so
@@ -14,13 +19,14 @@
  * Control flow publishes a thirteen-value snapshot behind a seqlock. Audio owns
  * the delay lines, copies the snapshot once per block and never logs, waits
  * or touches media. Two slightly detuned strings are mixed for every note;
- * 12-string and mandolin modes make the second string an octave higher.
+ * Electric Bass adds a third unison for a fuller low end. 12-string and
+ * mandolin modes make the second string an octave higher.
  */
 #include "guitar.h"
 #include "vibe_dsp.h"
 
 #define NG_VOICES  8
-#define NG_STRINGS 2
+#define NG_STRINGS 3
 #define NG_MAX_DELAY 4096
 #define NG_MIN_NOTE 21
 #define NG_MAX_NOTE 96
@@ -35,6 +41,29 @@
 #define NG_BODY_MODES 4
 #define NG_BODY_Q     3.0f
 
+/* Reference low note for the pitch-scaled bass release. A held A1 keeps about
+ * half its envelope after 0.30 s (electric) or 0.58 s (upright); higher notes
+ * scale down so the tail never eats the next phrase or fills every voice. */
+#define NG_BASS_REF_HZ  55.0f
+#define NG_REL_MIN_S    0.08f
+#define NG_REL_MAX_S    0.70f
+
+/* A gentle post-pickup low shelf gives both basses more weight without a new
+ * DAW parameter or a subharmonic. Electric bass gets a little extra body to
+ * match its third string. One static one-pole per instance. */
+#define NG_LOW_SHELF_HZ 110.0f
+#define NG_LOW_SHELF_GAIN 0.34f
+#define NG_LOW_SHELF_GAIN_BASS 0.42f
+
+/* An Upright Bass is heard through a body / fingerboard microphone in these
+ * presets, not a magnetic pickup: no metal peak, warmer cable roll-off and
+ * more of the wooden shell. Electric Bass keeps its magnetic pickup voice. */
+enum {
+  NG_PICKUP_MODE_MAGNETIC = 0,
+  NG_PICKUP_MODE_BASS,
+  NG_PICKUP_MODE_MIC
+};
+
 /* Upright body knock. The velocity gate is 100/127 in the queue's thousandths.
  * Everything below is static and audio-owned; no host or libc calls. */
 #define NG_SLAP_RESONATORS 3
@@ -48,7 +77,7 @@ typedef struct {
 
 typedef struct {
   ng_string str[NG_STRINGS];
-  float env, level;
+  float env, level, rel;
   int note, gate;
 } ng_voice;
 
@@ -76,12 +105,15 @@ static nam_guitar_params ng_params = {
 static int ng_reset_req;
 static ng_voice ng_voices[NG_VOICES];     /* audio flow only */
 static float ng_dc, ng_dc_prev;           /* audio flow only */
+static float ng_low_lp, ng_low_a;         /* audio-only bass low shelf */
+static int ng_low_ready;
 static ng_slap ng_slap_state;             /* audio flow only */
 
 /* Audio-only filter state for the resonant pickup voice, tone and humbucker
  * blend. Coefficient recalculation happens when a voice/tone index changes. */
 static float ng_tone_lp, ng_hb_lp, ng_pickup_lp;
 static int ng_tone_ready, ng_hb_ready, ng_tone_idx, ng_hb_last;
+static int ng_pickup_mode_last;
 static float ng_tone_a, ng_hb_a, ng_pickup_lp_a, ng_pickup_trim;
 static vd_svf ng_pickup_svf;
 static vd_svf_c ng_pickup_res;
@@ -92,7 +124,7 @@ static int ng_pickup_voice_last;
 static float ng_body_b0[NG_BODY_MODES], ng_body_b1[NG_BODY_MODES], ng_body_b2[NG_BODY_MODES];
 static float ng_body_a1[NG_BODY_MODES], ng_body_a2[NG_BODY_MODES];
 static float ng_body_z1[NG_BODY_MODES], ng_body_z2[NG_BODY_MODES];
-static int ng_body_mode, ng_body_ready;
+static int ng_body_mode, ng_body_ready, ng_body_low;
 
 static const float PICK_POS[3] = { 0.18f, 0.45f, 0.72f }; /* bridge / middle / neck */
 
@@ -104,8 +136,14 @@ static const float PICKUP_TRIM[NAM_PICKUP_VOICE_COUNT]   = { 1.0f, 1.0f, 1.0f, 1
 
 /* Body knock: a 150-600 Hz wooden band with three low shell modes. Tight moves
  * the noise up and shortens the burst; Warm keeps it broad and woody. */
-static const float SLAP_RES_HZ[NG_SLAP_RESONATORS] = { 90.0f, 180.0f, 350.0f };
-static const float SLAP_NOISE_HZ[NAM_SLAP_TONE_COUNT] = { 220.0f, 340.0f, 520.0f };
+static const float SLAP_RES_HZ[2][NG_SLAP_RESONATORS] = {
+  { 90.0f, 180.0f, 350.0f },    /* Upright fingerboard / shell */
+  { 140.0f, 300.0f, 620.0f }   /* Electric bass roundwound pop */
+};
+static const float SLAP_NOISE_HZ[2][NAM_SLAP_TONE_COUNT] = {
+  { 220.0f, 340.0f, 520.0f },
+  { 320.0f, 520.0f, 760.0f }
+};
 static const float SLAP_NOISE_Q[NAM_SLAP_TONE_COUNT]  = { 1.2f, 1.7f, 2.3f };
 static const float SLAP_DECAY_S[NAM_SLAP_TONE_COUNT]  = { 0.014f, 0.010f, 0.006f };
 static const float SLAP_RES_W[NG_SLAP_RESONATORS][NAM_SLAP_TONE_COUNT] = {
@@ -134,12 +172,15 @@ void nam_guitar_init(float sample_rate)
   ng_release_slap = vd_coef(0.055f, ng_sr);
   ng_release_upright = vd_coef(0.16f, ng_sr);
   ng_hb_a = 1.0f - vd_coef(0.15915494f / 2200.0f, ng_sr);
+  ng_low_a = 1.0f - vd_coef(0.15915494f / NG_LOW_SHELF_HZ, ng_sr);
+  ng_low_lp = 0.0f;
+  ng_low_ready = 0;
   ng_gen = 0;
   ng_reset_req = 0;
   ng_dc = ng_dc_prev = 0.0f;
   ng_tone_lp = ng_hb_lp = ng_pickup_lp = 0.0f;
   ng_tone_ready = ng_hb_ready = 0;
-  ng_tone_idx = ng_hb_last = ng_pickup_voice_last = -1;
+  ng_tone_idx = ng_hb_last = ng_pickup_voice_last = ng_pickup_mode_last = -1;
   ng_pickup_svf.ic1 = ng_pickup_svf.ic2 = 0.0f;
   vd_svf_set(&ng_pickup_res, PICKUP_RES_HZ[NAM_PICKUP_VOICE_SINGLE], 2.0f, ng_sr);
   ng_pickup_lp_a = 1.0f - vd_coef(0.15915494f /
@@ -147,18 +188,20 @@ void nam_guitar_init(float sample_rate)
   ng_pickup_trim = PICKUP_TRIM[NAM_PICKUP_VOICE_SINGLE];
   ng_body_mode = -1;
   ng_body_ready = 0;
+  ng_body_low = -1;
   for (k = 0; k < NG_BODY_MODES; k++) ng_body_z1[k] = ng_body_z2[k] = 0.0f;
   ng_slap_state.rng.s = 0x9E3779B9u;
-  vd_svf_set(&ng_slap_state.noise_c, SLAP_NOISE_HZ[NAM_SLAP_TONE_WARM],
+  vd_svf_set(&ng_slap_state.noise_c, SLAP_NOISE_HZ[0][NAM_SLAP_TONE_WARM],
              SLAP_NOISE_Q[NAM_SLAP_TONE_WARM], ng_sr);
   for (k = 0; k < NG_SLAP_RESONATORS; k++)
-    vd_svf_set(&ng_slap_state.res_c[k], SLAP_RES_HZ[k], 3.5f, ng_sr);
+    vd_svf_set(&ng_slap_state.res_c[k], SLAP_RES_HZ[0][k], 3.5f, ng_sr);
   ng_slap_clear();
   for (i = 0; i < NG_VOICES; i++) {
     ng_voices[i].note = -1;
     ng_voices[i].gate = 0;
     ng_voices[i].env = 0.0f;
     ng_voices[i].level = 0.0f;
+    ng_voices[i].rel = ng_release;
     for (s = 0; s < NG_STRINGS; s++) {
       ng_voices[i].str[s].len = 1;
       ng_voices[i].str[s].frac = 0.0f;
@@ -218,25 +261,32 @@ static float pick_noise(vd_noise *rng, float env)
   return vd_noise_next(rng) * env;
 }
 
-/* Upright only: a hard note sometimes strikes the fingerboard and wakes the
- * wooden shell. Probability is in thousandths; the velocity gate is 100/127. */
+/* A hard note sometimes strikes the fingerboard and wakes the wooden shell;
+ * on electric bass the same controls give a roundwound pop. Probability is in
+ * thousandths; the velocity gate is 100/127. */
 static void slap_trigger(const nam_guitar_params *p, int vel)
 {
-  int tone, k;
-  if (p->type != NAM_GUITAR_TYPE_UPRIGHT || !p->slap_on) return;
+  int tone, k, electric;
+  if (!p->slap_on) return;
+  electric = p->type == NAM_GUITAR_TYPE_BASS;
+  if (!electric && p->type != NAM_GUITAR_TYPE_UPRIGHT) return;
   if (p->slap_probability <= 0 || p->slap_level <= 0) return;
   if (vel <= NG_SLAP_VEL_GATE) return;
   if ((int)(vd_rand() % 1000u) >= p->slap_probability) return;
 
   tone = vd_clamp(p->slap_tone, 0, NAM_SLAP_TONE_COUNT - 1);
-  vd_svf_set(&ng_slap_state.noise_c, SLAP_NOISE_HZ[tone], SLAP_NOISE_Q[tone], ng_sr);
+  vd_svf_set(&ng_slap_state.noise_c, SLAP_NOISE_HZ[electric][tone],
+             SLAP_NOISE_Q[tone], ng_sr);
+  for (k = 0; k < NG_SLAP_RESONATORS; k++)
+    vd_svf_set(&ng_slap_state.res_c[k], SLAP_RES_HZ[electric][k], 3.5f, ng_sr);
   for (k = 0; k < NG_SLAP_RESONATORS; k++)
     ng_slap_state.res[k].ic1 = ng_slap_state.res[k].ic2 = 0.0f;
   ng_slap_state.noise.ic1 = ng_slap_state.noise.ic2 = 0.0f;
   ng_slap_state.tone = tone;
   ng_slap_state.env = 1.0f;
   ng_slap_state.decay = vd_coef(SLAP_DECAY_S[tone], ng_sr);
-  ng_slap_state.amp = (float)p->slap_level * 0.001f * (float)vel * 0.001f;
+  ng_slap_state.amp = (float)p->slap_level * 0.001f * (float)vel * 0.001f *
+                      (electric ? 0.65f : 1.0f);
   ng_slap_state.rng.s = vd_rand() ^ ((uint32_t)vel * 2654435769u) ^ 0xA5A5A5A5u;
   if (!ng_slap_state.rng.s) ng_slap_state.rng.s = 0x9E3779B9u;
   ng_slap_state.active = 1;
@@ -263,22 +313,26 @@ static float slap_tick(void)
   return out;
 }
 
-/* Slap and upright notes decay faster than a round thumb note. */
+/* Bass loops hold their energy longer. Slap keeps a shorter snap; the upright
+ * finger loop is the longest so a double bass note rings well past the gate. */
 static float damping_coef(int damping, int type, int style)
 {
-  float x = (float)damping * 0.001f, d;
+  float x = (float)damping * 0.001f, d, hi;
   int low = type == NAM_GUITAR_TYPE_BASS || type == NAM_GUITAR_TYPE_UPRIGHT;
   if (x < 0.45f) d = 0.98f + (0.992f - 0.98f) * (x / 0.45f);
   else if (x < 0.75f) d = 0.992f + (0.994f - 0.992f) * ((x - 0.45f) / 0.30f);
   else d = 0.994f + (0.996f - 0.994f) * ((x - 0.75f) / 0.25f);
+  hi = 0.997f;
   if (low) {
     if (style == NAM_BASS_STYLE_SLAP)
       d -= type == NAM_GUITAR_TYPE_UPRIGHT ? 0.006f : 0.004f;
-    else if (style == NAM_BASS_STYLE_UPRIGHT) d -= 0.005f;
-    else if (style == NAM_BASS_STYLE_THUMB) d += 0.0003f;
-    else d += 0.0006f;
+    else if (style == NAM_BASS_STYLE_UPRIGHT) d += 0.0006f;
+    else if (style == NAM_BASS_STYLE_THUMB) d += 0.0004f;
+    else d += 0.0008f;
+    d += 0.0020f;
+    hi = 0.9982f;
   } else if (type == NAM_GUITAR_TYPE_MANDOLIN) d -= 0.002f;
-  return vd_clamp(d, 0.970f, 0.997f);
+  return vd_clamp(d, 0.970f, hi);
 }
 
 static float note_hz(int note, int type)
@@ -318,7 +372,8 @@ static void pluck(ng_string *s, float freq, const nam_guitar_params *p, vd_noise
   else pick = PICK_POS[p->pick];
 
   /* A shaped burst centred on the contact point. Slap keeps the bright
-   * triangular pick shape; thumb and upright use a broad, low-passed body. */
+   * triangular snap; the other bass styles use a broader, darker body so the
+   * fundamental and low mids carry a thicker string. */
   idx = (int)(pick * (float)s->len);
   if (idx < 0) idx = 0;
   if (idx >= s->len) idx = s->len - 1;
@@ -329,21 +384,21 @@ static void pluck(ng_string *s, float freq, const nam_guitar_params *p, vd_noise
     if (low) {
       float shape, a, gain;
       if (slap) {
-        shape = 0.16f + 0.84f * tri * (0.75f + 0.25f * bright);
-        a = 0.40f + 0.24f * bright;
-        gain = 2.2f;
+        shape = 0.20f + 0.80f * tri * (0.75f + 0.25f * bright);
+        a = 0.34f + 0.20f * bright;
+        gain = 2.3f;
       } else if (upright) {
-        shape = 0.55f + 0.45f * tri * (0.7f + 0.3f * bright);
-        a = 0.12f + 0.10f * bright;
-        gain = 2.5f;
+        shape = 0.63f + 0.37f * tri * (0.7f + 0.3f * bright);
+        a = 0.07f + 0.06f * bright;
+        gain = 3.4f;
       } else if (thumb) {
-        shape = 0.45f + 0.55f * tri;
-        a = 0.18f + 0.10f * bright;
-        gain = 2.2f;
+        shape = 0.55f + 0.45f * tri;
+        a = 0.07f + 0.05f * bright;
+        gain = 2.9f;
       } else {
-        shape = 0.30f + 0.70f * tri * (0.8f + 0.2f * bright);
-        a = 0.32f + 0.16f * bright;
-        gain = 1.6f;
+        shape = 0.42f + 0.58f * tri * (0.8f + 0.2f * bright);
+        a = 0.14f + 0.09f * bright;
+        gain = 2.2f;
       }
       lp += a * (pick_noise(rng, shape) * 0.7f - lp);
       s->line[i] = lp * gain;
@@ -426,23 +481,32 @@ static void pickup_gains(int mode, float *b, float *m, float *n)
 /* Four constant-skirt band-pass modes. vd_sin() takes turns, so f/sr is the
  * phase and +0.25 turns gives the cosine. Coefficients are rebuilt only when
  * the mode changes, never per sample. */
-static void body_set_coeffs(int mode)
+static void body_set_coeffs(int mode, int low)
 {
-  static const float FREQ[NAM_BODY_TYPE_COUNT][NG_BODY_MODES] = {
-    { 120.0f, 250.0f, 500.0f, 1000.0f },   /* Electric */
-    { 150.0f, 300.0f, 650.0f, 1200.0f },   /* Semi-Hollow */
-    { 100.0f, 220.0f, 450.0f, 900.0f }     /* Acoustic */
+  static const float FREQ[2][NAM_BODY_TYPE_COUNT][NG_BODY_MODES] = {
+    {
+      { 120.0f, 250.0f, 500.0f, 1000.0f },  /* Electric */
+      { 150.0f, 300.0f, 650.0f, 1200.0f },  /* Semi-Hollow */
+      { 100.0f, 220.0f, 450.0f, 900.0f }    /* Acoustic */
+    },
+    {
+      { 65.0f, 120.0f, 240.0f, 480.0f },    /* Electric bass */
+      { 70.0f, 130.0f, 270.0f, 540.0f },    /* Semi-Hollow bass */
+      { 55.0f, 110.0f, 220.0f, 440.0f }     /* Upright / Acoustic bass */
+    }
   };
   int k;
   if (mode < 0 || mode >= NAM_BODY_TYPE_COUNT) mode = NAM_BODY_ELECTRIC;
+  if (low) low = 1;
   ng_body_mode = mode;
+  ng_body_low = low;
   for (k = 0; k < NG_BODY_MODES; k++) {
-    float f = FREQ[mode][k], phase, sn, cs, alpha, a0;
+    float f = FREQ[low][mode][k], phase, sn, cs, alpha, a0;
     if (f > ng_sr * 0.45f) f = ng_sr * 0.45f;
     phase = f / ng_sr;
     sn = vd_sin(phase);
     cs = vd_sin(phase + 0.25f);
-    alpha = sn / (2.0f * NG_BODY_Q);
+    alpha = sn / (2.0f * (low ? 4.0f : NG_BODY_Q));
     if (alpha < 0.001f) alpha = 0.001f;
     a0 = 1.0f + alpha;
     ng_body_b0[k] = alpha / a0;
@@ -461,9 +525,10 @@ void nam_guitar_note_on(int note, int vel)
   nam_guitar_params p;
   ng_voice *v = 0;
   float vf = vel > 0 ? (float)vel * 0.001f : 0.35f;
-  float f1, f2;
+  float f1, f2, f3, rel_s, drift = 1.0f;
   vd_noise rng;
-  int i, s, low;
+  uint32_t r;
+  int i, s, low, bass, upright, slap;
 
   nam_guitar_copy(&p);
   slap_trigger(&p, vel);
@@ -477,22 +542,52 @@ void nam_guitar_note_on(int note, int vel)
   }
 
   low = p.type == NAM_GUITAR_TYPE_BASS || p.type == NAM_GUITAR_TYPE_UPRIGHT;
+  bass = p.type == NAM_GUITAR_TYPE_BASS;
+  upright = p.type == NAM_GUITAR_TYPE_UPRIGHT;
+  slap = low && p.style == NAM_BASS_STYLE_SLAP;
   note = vd_clamp(note, 0, 127);
   f1 = note_hz(note, p.type);
+  /* Occasionally a finger lands a few cents off, so repeated bass notes do
+   * not line up like a machine. It is a tiny pitch drift, not a subharmonic. */
+  if (low) {
+    r = vd_rand();
+    if ((r & 15u) < 3u) drift = ((r >> 4) & 1u) ? 1.0045f : 0.9955f;
+    f1 *= drift;
+  }
   f2 = p.type == NAM_GUITAR_TYPE_12_STRING || p.type == NAM_GUITAR_TYPE_MANDOLIN ? f1 * 2.0f : f1;
-  if (low) f2 += p.style == NAM_BASS_STYLE_SLAP ? 0.60f : 0.25f;
+  if (low) f2 += slap ? 0.60f : 0.25f;
   else f2 += p.type == NAM_GUITAR_TYPE_MANDOLIN ? 1.0f : 0.5f;   /* slow beat */
   if (f2 > ng_sr * 0.45f) f2 = ng_sr * 0.45f;
+  /* Electric bass gets a third, slightly flat unison. It beats against the
+   * other two strings and fills out the note without a subharmonic. */
+  f3 = f1;
+  if (bass) {
+    f3 -= slap ? 0.38f : 0.18f;
+    if (f3 < 20.0f) f3 = 20.0f;
+  }
 
   rng.s = vd_rand() ^ ((uint32_t)note * 2654435769u) ^ (uint32_t)(ng_sr * 100.0f);
   if (!rng.s) rng.s = 0x9E3779B9u;
-  for (s = 0; s < NG_STRINGS; s++)
-    pluck(&v->str[s], s ? f2 : f1, &p, &rng);
+  for (s = 0; s < (bass ? NG_STRINGS : 2); s++)
+    pluck(&v->str[s], s == 0 ? f1 : s == 1 ? f2 : f3, &p, &rng);
+  /* The extra unison fills the note but gives way to the two main strings in
+   * the tail, keeping the electric bass shorter than a double bass note. */
+  if (bass) v->str[2].damp *= 0.9998f;
 
-  v->str[0].mix = low ? 0.85f : 0.70f;
-  v->str[1].mix = p.type == NAM_GUITAR_TYPE_UPRIGHT ? 0.12f :
-                  low ? (p.style == NAM_BASS_STYLE_SLAP ? 0.18f : 0.30f) :
+  v->str[0].mix = low ? 0.88f : 0.70f;
+  v->str[1].mix = upright ? 0.32f :
+                  low ? (slap ? 0.22f : 0.42f) :
                   (p.type == NAM_GUITAR_TYPE_12_STRING || p.type == NAM_GUITAR_TYPE_MANDOLIN ? 0.55f : 0.60f);
+  v->str[2].mix = bass ? (slap ? 0.20f : 0.24f) : 0.0f;
+  /* Longer half-life for lower notes, the inverse of the Karplus feedback
+   * time idea: a bass phrase keeps its tail instead of ending at note-off. */
+  if (low) {
+    rel_s = upright ? (slap ? 0.20f : 0.58f) : (slap ? 0.16f : 0.30f);
+    rel_s *= NG_BASS_REF_HZ / (f1 > 20.0f ? f1 : 20.0f);
+    if (rel_s < NG_REL_MIN_S) rel_s = NG_REL_MIN_S;
+    if (rel_s > NG_REL_MAX_S) rel_s = NG_REL_MAX_S;
+    v->rel = vd_coef(rel_s, ng_sr);
+  } else v->rel = ng_release;
   v->note = note;
   v->gate = 1;
   v->env = 0.0f;
@@ -508,35 +603,49 @@ void nam_guitar_note_off(int note)
 
 float nam_guitar_next(const nam_guitar_params *p)
 {
-  static const float BODY_W[NG_BODY_MODES] = { 0.30f, 0.20f, 0.15f, 0.10f };
+  static const float BODY_W[2][NG_BODY_MODES] = {
+    { 0.30f, 0.20f, 0.15f, 0.10f },
+    { 0.46f, 0.30f, 0.14f, 0.06f }
+  };
   float sum = 0.0f, out, bright_a, level, atk, rel, gb, gm, gn, tone_a;
-  float tone_hz, body_mix, resonant;
-  int i, s, k, low, tone, hum, body_on, pickup_voice;
+  float tone_hz, body_mix, resonant, res_hz, lp_hz, peak_gain;
+  int i, s, k, low, bass, upright, slap, tone, hum, body_on, pickup_voice;
+  int pickup_mode, strings;
 
   if (__atomic_exchange_n(&ng_reset_req, 0, __ATOMIC_ACQUIRE)) {
     for (i = 0; i < NG_VOICES; i++) {
       ng_voices[i].note = -1;
       ng_voices[i].gate = 0;
       ng_voices[i].env = 0.0f;
+      ng_voices[i].rel = ng_release;
     }
     ng_dc = ng_dc_prev = 0.0f;
+    ng_low_lp = 0.0f;
+    ng_low_ready = 0;
     ng_tone_ready = ng_hb_ready = ng_body_ready = 0;
+    ng_body_low = -1;
     ng_pickup_svf.ic1 = ng_pickup_svf.ic2 = 0.0f;
     ng_pickup_lp = 0.0f;
-    ng_pickup_voice_last = -1;
+    ng_pickup_voice_last = ng_pickup_mode_last = -1;
     for (i = 0; i < NG_BODY_MODES; i++) ng_body_z1[i] = ng_body_z2[i] = 0.0f;
     ng_slap_clear();
   }
   if (!p) p = &ng_params;
   low = p->type == NAM_GUITAR_TYPE_BASS || p->type == NAM_GUITAR_TYPE_UPRIGHT;
-  if (p->type != NAM_GUITAR_TYPE_UPRIGHT || !p->slap_on ||
-      p->slap_probability <= 0 || p->slap_level <= 0) ng_slap_clear();
+  bass = p->type == NAM_GUITAR_TYPE_BASS;
+  upright = p->type == NAM_GUITAR_TYPE_UPRIGHT;
+  slap = low && p->style == NAM_BASS_STYLE_SLAP;
+  strings = bass ? NG_STRINGS : 2;   /* only electric bass ticks the third string */
+  pickup_mode = upright ? NG_PICKUP_MODE_MIC :
+                low ? NG_PICKUP_MODE_BASS : NG_PICKUP_MODE_MAGNETIC;
+  peak_gain = pickup_mode == NG_PICKUP_MODE_MIC ? 0.12f :
+              pickup_mode == NG_PICKUP_MODE_BASS ? 0.35f : 0.65f;
+  if (!low || !p->slap_on || p->slap_probability <= 0 || p->slap_level <= 0)
+    ng_slap_clear();
   bright_a = 0.18f + 0.78f * ((float)p->brightness * 0.001f);
-  if (low) bright_a *= p->style == NAM_BASS_STYLE_SLAP ? 0.95f :
-                       (p->style == NAM_BASS_STYLE_UPRIGHT ? 0.55f : 0.70f);
+  if (low) bright_a *= upright ? 0.30f : (slap ? 0.78f : 0.34f);
   level = (float)p->level * 0.001f;
-  atk = low ? (p->style == NAM_BASS_STYLE_UPRIGHT ? ng_attack * 0.25f : ng_attack)
-            : ng_attack;
+  atk = low ? (upright && !slap ? ng_attack * 0.30f : ng_attack) : ng_attack;
   rel = ng_release;
   if (p->style == NAM_BASS_STYLE_SLAP) rel = ng_release_slap;
   else if (p->style == NAM_BASS_STYLE_UPRIGHT) rel = ng_release_upright;
@@ -564,10 +673,10 @@ float nam_guitar_next(const nam_guitar_params *p)
     if (v->note < 0) continue;
     if (v->gate) v->env += (1.0f - v->env) * atk;
     else {
-      v->env *= rel;
+      v->env *= low ? v->rel : rel;
       if (v->env < 3.0e-4f) { v->note = -1; continue; }
     }
-    for (s = 0; s < NG_STRINGS; s++)
+    for (s = 0; s < strings; s++)
       vsum += string_tick(&v->str[s], bright_a, gb, gm, gn) * v->str[s].mix;
     sum += vsum * v->env * v->level;
   }
@@ -576,47 +685,62 @@ float nam_guitar_next(const nam_guitar_params *p)
   out = sum * level;
 
   /* Body resonance is linear, so applying it to the summed taps is equivalent
-   * to colouring each string before the pickup blend. It runs before the
-   * pickup tone/humbucker smoothing below. */
+   * to colouring each string before the pickup blend. Upright's microphone
+   * hears more of the wooden shell than a magnetic pickup would. */
   body_on = p->body_on && p->body_mix > 0;
   if (!body_on) {
     if (ng_body_ready) {
       for (k = 0; k < NG_BODY_MODES; k++) ng_body_z1[k] = ng_body_z2[k] = 0.0f;
       ng_body_ready = 0;
+      ng_body_low = -1;
     }
   } else {
-    if (!ng_body_ready || ng_body_mode != p->body_type) body_set_coeffs(p->body_type);
+    if (!ng_body_ready || ng_body_mode != p->body_type || ng_body_low != low)
+      body_set_coeffs(p->body_type, low);
     resonant = 0.0f;
     for (k = 0; k < NG_BODY_MODES; k++) {
       float v = ng_body_b0[k] * out + ng_body_z1[k];
       ng_body_z1[k] = ng_body_b1[k] * out - ng_body_a1[k] * v + ng_body_z2[k];
       ng_body_z2[k] = ng_body_b2[k] * out - ng_body_a2[k] * v;
-      resonant += BODY_W[k] * v;
+      resonant += BODY_W[low][k] * v;
     }
     body_mix = (float)p->body_mix * 0.001f;
+    if (pickup_mode == NG_PICKUP_MODE_MIC)
+      body_mix = vd_clamp(body_mix * 1.5f, 0.0f, 0.75f);
     out += resonant * body_mix;
   }
 
-  /* Pickup voice: the mixed tap signal gets a modest resonant peak, then the
-   * voice's fixed cable low-pass and output trim. This is the electric pickup
-   * colour before the user's tone knob and the optional humbucker blend. */
+  /* Pickup voice: electric bass keeps the magnetic peak and cable roll-off;
+   * upright uses a broad, magnetic-free microphone response. The mode is
+   * derived from the instrument, so no new DAW parameter is needed. */
   pickup_voice = vd_clamp(p->voice, 0, NAM_PICKUP_VOICE_COUNT - 1);
-  if (pickup_voice != ng_pickup_voice_last) {
+  if (pickup_voice != ng_pickup_voice_last || pickup_mode != ng_pickup_mode_last) {
     ng_pickup_voice_last = pickup_voice;
-    vd_svf_set(&ng_pickup_res, PICKUP_RES_HZ[pickup_voice], 2.0f, ng_sr);
-    ng_pickup_lp_a = 1.0f - vd_coef(0.15915494f / PICKUP_LP_HZ[pickup_voice], ng_sr);
-    ng_pickup_trim = PICKUP_TRIM[pickup_voice];
+    ng_pickup_mode_last = pickup_mode;
+    res_hz = PICKUP_RES_HZ[pickup_voice];
+    lp_hz = PICKUP_LP_HZ[pickup_voice];
+    if (pickup_mode == NG_PICKUP_MODE_MIC) {
+      res_hz *= 0.35f;
+      lp_hz *= 0.45f;
+    } else if (pickup_mode == NG_PICKUP_MODE_BASS) {
+      res_hz *= 0.60f;
+      lp_hz *= 0.62f;
+    }
+    vd_svf_set(&ng_pickup_res, res_hz, 2.0f, ng_sr);
+    ng_pickup_lp_a = 1.0f - vd_coef(0.15915494f / lp_hz, ng_sr);
+    ng_pickup_trim = PICKUP_TRIM[pickup_voice] *
+                     (pickup_mode == NG_PICKUP_MODE_MIC ? 0.95f : 1.0f);
     ng_pickup_svf.ic1 = ng_pickup_svf.ic2 = 0.0f;
     ng_pickup_lp = out;
   }
   {
     vd_svf_out peak = vd_svf_tick(&ng_pickup_svf, &ng_pickup_res, out);
-    out += 0.65f * peak.bp;
+    out += peak_gain * peak.bp;
     ng_pickup_lp += ng_pickup_lp_a * (out - ng_pickup_lp);
     out = ng_pickup_lp * ng_pickup_trim;
   }
 
-  if (hum) {
+  if (hum && pickup_mode != NG_PICKUP_MODE_MIC) {
     if (!ng_hb_ready) { ng_hb_lp = out; ng_hb_ready = 1; }
     else ng_hb_lp += ng_hb_a * (out - ng_hb_lp);
     out = out * 0.65f + ng_hb_lp * 0.35f;
@@ -625,6 +749,17 @@ float nam_guitar_next(const nam_guitar_params *p)
     if (!ng_tone_ready) { ng_tone_lp = out; ng_tone_ready = 1; }
     else ng_tone_lp += ng_tone_a * (out - ng_tone_lp);
     out = ng_tone_lp;
+  }
+
+  /* Bass-only weight: add a little of the post-pickup low pass back in. It is
+   * a shelf, not a subharmonic, so the played pitch stays at 55 Hz. */
+  if (low) {
+    if (!ng_low_ready) { ng_low_lp = out; ng_low_ready = 1; }
+    else ng_low_lp += ng_low_a * (out - ng_low_lp);
+    out += (bass ? NG_LOW_SHELF_GAIN_BASS : NG_LOW_SHELF_GAIN) * ng_low_lp;
+  } else if (ng_low_ready) {
+    ng_low_lp = 0.0f;
+    ng_low_ready = 0;
   }
 
   {

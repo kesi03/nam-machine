@@ -9,6 +9,6 @@ export PATH="$ROOT/scripts/shims:$PATH"
 if [ -z "${HOME:-}" ]; then HOME="${USERPROFILE:-$ROOT}"; export HOME; fi
 
 sh sdk/tools/build.sh ../firmware/nam-machine
-python3 scripts/package.py
+python scripts/package.py
 node sdk/tools/vibe-check.mjs sdk/build/nam-machine.wasm \
   --manifest firmware/nam-machine/firmware.json --seconds 5

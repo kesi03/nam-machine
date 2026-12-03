@@ -3,10 +3,10 @@
  * nam-machine guitar-rig effects.
  *
  * Gate and Compressor use peak followers with fast attack / slow release.
- * Auto-Wah is an envelope-followed resonant band-pass. Delay is a damped
- * circular buffer; Echo adds feedback repeats with Tape filtering or Analogue
- * wow. Reverb is four damped combs into two all-passes. Nothing here is
- * convolution, and every buffer is static.
+ * The full Auto-Wah and stereo Leslie engines live in wah_leslie.c. Delay is a
+ * damped circular buffer; Echo adds feedback repeats with Tape filtering or
+ * Analogue wow. Reverb is four damped combs into two all-passes. Nothing here
+ * is convolution, and every buffer is static.
  */
 #include "effects.h"
 #include "vibe_dsp.h"
@@ -16,6 +16,8 @@
 #define NAM_FX_ECHO_SIZE  131072
 #define NAM_FX_COMB_SIZE  6144
 #define NAM_FX_AP_SIZE    2048
+#define NAM_FX_CHORUS_SIZE 4096
+#define NAM_FX_FLANGER_SIZE 1024
 #define NAM_ECHO_LFO_HZ   0.37f
 
 static float fx_sr = 48000.0f;
@@ -27,14 +29,11 @@ static int fx_reset_pre, fx_reset_post;  /* control writes, audio exchanges */
 /* Audio-only state. */
 static float fx_gate_env, fx_gate_gain;
 static float fx_comp_env, fx_comp_gain;
-static float fx_wah_env, fx_wah_ready;
 /* Block activity envelopes. With no input and no audible tail there is no
  * reason to walk the long delay/echo/comb buffers: the host can call audio
  * before the first key, so that idle path has to be as cheap as possible. */
 static float fx_pre_env, fx_post_env;
 #define FX_SILENT 1.0e-7f
-static vd_svf fx_wah_state;
-static vd_svf_c fx_wah_coef;
 
 static float fx_delay[NAM_FX_DELAY_SIZE];
 static int fx_delay_pos, fx_delay_len;
@@ -45,6 +44,23 @@ static float fx_delay_lp;
 static float fx_echo[NAM_FX_ECHO_SIZE];
 static int fx_echo_pos, fx_echo_len;
 static float fx_echo_lp, fx_echo_lfo, fx_echo_lfo_inc, fx_echo_tape_retain;
+
+/* Mono modulation block, before Delay. The chorus line always records the dry
+ * signal; the flanger feedback line is always ticked. Wet/depth values are
+ * smoothed so a footswitch change fades instead of clicking. The octaver is
+ * first so its zero-crossing detector sees the unmodulated note. */
+static float fx_chorus[NAM_FX_CHORUS_SIZE];
+static int fx_chorus_pos;
+static float fx_chorus_phase, fx_chorus_wet, fx_chorus_depth;
+static float fx_flanger[NAM_FX_FLANGER_SIZE];
+static int fx_flanger_pos;
+static float fx_flanger_phase, fx_flanger_wet, fx_flanger_depth;
+static float fx_tremolo_phase, fx_tremolo_depth;
+static float fx_octave_sub_state, fx_octave_env;
+static float fx_octave_sub_lp, fx_octave_dc_x, fx_octave_dc_y, fx_octave_up_lp;
+static float fx_octave_sub_gain, fx_octave_up_gain;
+static int fx_octave_high;
+static int fx_reset_mod;                 /* control writes, audio exchanges */
 
 static float fx_comb[4][NAM_FX_COMB_SIZE];
 static float fx_comb_lp[4];
@@ -63,6 +79,30 @@ static inline float fx_limit(float v)
 static inline float fx_smooth(float cur, float target, float retain)
 {
   return target + (cur - target) * retain;
+}
+
+/* Fractional read from a circular line. `back` is in samples behind the write
+ * pointer and is always positive for the chorus and flanger taps. */
+static inline float fx_line_read(const float *buf, int size, int w, float back)
+{
+  int base = (int)back, r;
+  float frac = back - (float)base, a, b;
+  r = w - base;
+  while (r < 0) r += size;
+  while (r >= size) r -= size;
+  b = buf[r];
+  r--;
+  if (r < 0) r += size;
+  a = buf[r];
+  return a * frac + b * (1.0f - frac);
+}
+
+static inline float fx_trem_wave(float ph, int shape)
+{
+  float s = vd_sin(ph);
+  if (shape == 1) return 1.0f - 4.0f * (ph < 0.5f ? ph : 1.0f - ph);
+  if (shape == 2) return s >= 0.0f ? 1.0f : -1.0f;
+  return s;
 }
 
 /* dB is in tenths. amplitude = 10^(dB/20) = 2^(dB/6.0206). */
@@ -113,16 +153,36 @@ void nam_fx_init(float sample_rate)
   fx_echo_tape_retain = vd_coef(0.15915494f / 4000.0f, fx_sr);
   for (i = 0; i < NAM_FX_ECHO_SIZE; i++) fx_echo[i] = 0.0f;
 
+  for (i = 0; i < NAM_FX_CHORUS_SIZE; i++) fx_chorus[i] = 0.0f;
+  fx_chorus_pos = 0;
+  fx_chorus_phase = 0.0f;
+  fx_chorus_wet = 0.0f;
+  fx_chorus_depth = 0.0f;
+  for (i = 0; i < NAM_FX_FLANGER_SIZE; i++) fx_flanger[i] = 0.0f;
+  fx_flanger_pos = 0;
+  fx_flanger_phase = 0.0f;
+  fx_flanger_wet = 0.0f;
+  fx_flanger_depth = 0.0f;
+  fx_tremolo_phase = 0.0f;
+  fx_tremolo_depth = 0.0f;
+  fx_octave_sub_state = 1.0f;
+  fx_octave_env = 0.0f;
+  fx_octave_sub_lp = 0.0f;
+  fx_octave_dc_x = fx_octave_dc_y = 0.0f;
+  fx_octave_up_lp = 0.0f;
+  fx_octave_sub_gain = fx_octave_up_gain = 0.0f;
+  fx_octave_high = 0;
+
   fx_gate_env = fx_gate_gain = 0.0f;
   fx_comp_env = 0.0f;
   fx_comp_gain = 1.0f;
-  fx_wah_env = fx_wah_ready = 0.0f;
-  fx_wah_state.ic1 = fx_wah_state.ic2 = 0.0f;
+  nmwl_init(fx_sr);
   fx_pre_env = 0.0f;
   fx_post_env = 0.0f;
   fx_gen = 0;
   __atomic_store_n(&fx_reset_pre, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&fx_reset_post, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&fx_reset_mod, 0, __ATOMIC_RELEASE);
 }
 
 void nam_fx_defaults(int *v)
@@ -159,16 +219,58 @@ void nam_rig_defaults(int *v)
   v[NAM_RIG_BODY_ON] = 1;
   v[NAM_RIG_BODY_TYPE] = 0;       /* Electric */
   v[NAM_RIG_BODY_MIX] = 200;
+  v[NAM_RIG_WAH_MODE] = 2;        /* Envelope: the classic auto-wah */
+  v[NAM_RIG_WAH_VOICING] = 0;     /* Crybaby */
+  v[NAM_RIG_WAH_SHAPE] = 0;       /* Sine */
+  v[NAM_RIG_WAH_SPEED] = 2400;    /* 2.4 Hz in thousandths */
+  v[NAM_RIG_WAH_RES] = 5500;
+  v[NAM_RIG_WAH_LOW] = 330000;    /* Hz x 1000 */
+  v[NAM_RIG_WAH_HIGH] = 3400000;
+  v[NAM_RIG_WAH_ATTACK] = 12000;  /* ms x 1000 */
+  v[NAM_RIG_WAH_RELEASE] = 180000;
+  v[NAM_RIG_WAH_HOLD] = 120000;
+  v[NAM_RIG_WAH_DRIVE] = 200;
+  v[NAM_RIG_WAH_MIX] = 900;
+  v[NAM_RIG_LESLIE_ON] = 0;       /* CPU-heavy: explicitly off by default */
+  v[NAM_RIG_LESLIE_SPEED] = 1;    /* Slow; 2 is the new Medium */
+  v[NAM_RIG_LESLIE_RAMP] = 1500;
+  v[NAM_RIG_LESLIE_BALANCE] = 550;
+  v[NAM_RIG_LESLIE_DEPTH] = 750;
+  v[NAM_RIG_LESLIE_DRIVE] = 250;
+  v[NAM_RIG_LOW_CPU] = 0;
+  v[NAM_RIG_TREMOLO_ON] = 0;
+  v[NAM_RIG_TREMOLO_DEPTH] = 550;
+  v[NAM_RIG_TREMOLO_RATE] = 5200;   /* 5.2 Hz in thousandths */
+  v[NAM_RIG_TREMOLO_SHAPE] = 0;     /* Sine */
+  v[NAM_RIG_CHORUS_ON] = 0;
+  v[NAM_RIG_CHORUS_MIX] = 450;
+  v[NAM_RIG_CHORUS_RATE] = 450;     /* 0.45 Hz in thousandths */
+  v[NAM_RIG_CHORUS_DEPTH] = 550;
+  v[NAM_RIG_FLANGER_ON] = 0;
+  v[NAM_RIG_FLANGER_MIX] = 500;
+  v[NAM_RIG_FLANGER_RATE] = 350;    /* 0.35 Hz in thousandths */
+  v[NAM_RIG_FLANGER_DEPTH] = 550;
+  v[NAM_RIG_OCTAVE_ON] = 0;
+  v[NAM_RIG_OCTAVE_SUB] = 600;
+  v[NAM_RIG_OCTAVE_UP] = 450;
+  v[NAM_RIG_OCTAVE_MIX] = 700;
 }
 
 void nam_fx_prepare(const nam_fx_params *p)
 {
   nam_fx_params tmp;
+  nmwl_params w;
   if (!p) return;
   tmp = *p;
   __atomic_fetch_add(&fx_gen, 1, __ATOMIC_RELEASE);   /* odd: writing */
   fx_cur = tmp;
   __atomic_fetch_add(&fx_gen, 1, __ATOMIC_RELEASE);   /* even: stable */
+  /* The three old wah parameters remain the aliases of the new engine. */
+  w = p->full;
+  w.wah_on = p->wah_on;
+  w.wah_sensitivity = p->wah_sensitivity;
+  w.wah_depth = p->wah_depth;
+  nmwl_prepare(&w);
 }
 
 void nam_fx_copy(nam_fx_params *dst)
@@ -188,6 +290,17 @@ void nam_fx_reset_request(void)
 {
   __atomic_store_n(&fx_reset_pre, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&fx_reset_post, 1, __ATOMIC_RELEASE);
+  nmwl_reset_request();
+}
+
+void nam_fx_mod_reset_request(void)
+{
+  __atomic_store_n(&fx_reset_mod, 1, __ATOMIC_RELEASE);
+}
+
+void nam_fx_set_pedal(int pos1000)
+{
+  nmwl_set_pedal(pos1000);
 }
 
 static void fx_clear_pre(void)
@@ -196,8 +309,6 @@ static void fx_clear_pre(void)
   fx_gate_env = fx_gate_gain = 0.0f;
   fx_comp_env = 0.0f;
   fx_comp_gain = 1.0f;
-  fx_wah_env = fx_wah_ready = 0.0f;
-  fx_wah_state.ic1 = fx_wah_state.ic2 = 0.0f;
   /* A toggle while the rig is silent must not put a 131k-sample memset in the
    * audio flow. Any remaining tail is already below the silence threshold. */
   if (fx_pre_env > FX_SILENT) {
@@ -233,7 +344,7 @@ void nam_fx_process_pre(float *buf, int frames)
 {
   nam_fx_params p;
   float thr, ratio, gate_lo, gate_hi, gate_open, gate_shut;
-  float env_a, env_r, gain_a, gain_r, sens, depth, peak = 0.0f;
+  float env_a, env_r, gain_a, gain_r, peak = 0.0f;
   int i, gate_open_state = 0;
 
   if (!buf || frames <= 0) return;
@@ -270,17 +381,6 @@ void nam_fx_process_pre(float *buf, int frames)
   gain_a = vd_coef(0.004f, fx_sr);
   gain_r = vd_coef(0.130f, fx_sr);
 
-  sens = (float)p.wah_sensitivity * 0.001f;
-  depth = (float)p.wah_depth * 0.001f;
-  if (sens < 0.0f) sens = 0.0f;
-  if (sens > 1.0f) sens = 1.0f;
-  if (depth < 0.0f) depth = 0.0f;
-  if (depth > 1.0f) depth = 1.0f;
-  if (!fx_wah_ready) {
-    vd_svf_set(&fx_wah_coef, 180.0f, 3.0f + 6.0f * sens, fx_sr);
-    fx_wah_ready = 1;
-  }
-
   for (i = 0; i < frames; i++) {
     float x = fx_limit(buf[i]);
     float ax = vd_absf(x);
@@ -310,21 +410,34 @@ void nam_fx_process_pre(float *buf, int frames)
       x *= fx_comp_gain;
     }
 
-    if (p.wah_on && depth > 0.0f) {
-      vd_svf_out o;
-      float ax2 = vd_absf(x);
-      float c = ax2 > fx_wah_env ? env_a : env_r;
-      float drive, hz;
-      fx_wah_env = fx_smooth(fx_wah_env, ax2, c);
-      drive = vd_clamp(fx_wah_env * (0.40f + 2.0f * sens), 0.0f, 1.0f);
-      hz = 160.0f + 3200.0f * drive;
-      if ((i & 7) == 0) vd_svf_set(&fx_wah_coef, hz, 3.0f + 6.0f * sens, fx_sr);
-      o = vd_svf_tick(&fx_wah_state, &fx_wah_coef, x);
-      x = x * (1.0f - 0.40f * depth) + o.bp * (1.1f + 1.5f * depth) * depth;
-    }
-
     buf[i] = fx_limit(x);
   }
+  /* Full engine: sweep, envelope, touch, talk, pedal and low-CPU aliases. */
+  nmwl_process_wah(buf, frames);
+}
+
+void nam_fx_process_leslie(float *left, float *right, int frames)
+{
+  nmwl_process_leslie(left, right, frames);
+}
+
+static void fx_clear_mod(void)
+{
+  int i;
+  for (i = 0; i < NAM_FX_CHORUS_SIZE; i++) fx_chorus[i] = 0.0f;
+  for (i = 0; i < NAM_FX_FLANGER_SIZE; i++) fx_flanger[i] = 0.0f;
+  fx_chorus_pos = fx_flanger_pos = 0;
+  fx_chorus_phase = fx_flanger_phase = fx_tremolo_phase = 0.0f;
+  fx_chorus_wet = fx_chorus_depth = 0.0f;
+  fx_flanger_wet = fx_flanger_depth = 0.0f;
+  fx_tremolo_depth = 0.0f;
+  fx_octave_sub_state = 1.0f;
+  fx_octave_env = 0.0f;
+  fx_octave_sub_lp = 0.0f;
+  fx_octave_dc_x = fx_octave_dc_y = 0.0f;
+  fx_octave_up_lp = 0.0f;
+  fx_octave_sub_gain = fx_octave_up_gain = 0.0f;
+  fx_octave_high = 0;
 }
 
 void nam_fx_process_post(float *buf, int frames)
@@ -333,16 +446,25 @@ void nam_fx_process_post(float *buf, int frames)
   float delay_fb, delay_mix, delay_damp;
   float echo_fb, echo_mix, echo_retain, echo_wow;
   float rev_fb, rev_damp, rev_mix, peak = 0.0f, tail_peak;
-  int delay_len, echo_len, preset, i, k;
+  float mod_retain, chorus_wet_t, chorus_depth_t, chorus_rate, chorus_base;
+  float flanger_wet_t, flanger_depth_t, flanger_rate, flanger_fb;
+  float trem_depth_t, trem_rate, oct_sub_t, oct_up_t;
+  float oct_sub_ret, oct_up_ret, oct_dc_r, oct_env_ret, ratio;
+  int delay_len, echo_len, preset, i, k, mod_active;
 
   if (!buf || frames <= 0) return;
   if (__atomic_exchange_n(&fx_reset_post, 0, __ATOMIC_ACQ_REL)) fx_clear_post();
+  if (__atomic_exchange_n(&fx_reset_mod, 0, __ATOMIC_ACQ_REL)) fx_clear_mod();
   nam_fx_copy(&p);
   for (i = 0; i < frames; i++) {
     float a = vd_absf(buf[i]);
     if (a > peak) peak = a;
   }
-  if (!(p.delay_on || p.echo_on || p.reverb_on)) {
+  mod_active = p.tremolo_on || p.chorus_on || p.flanger_on || p.octave_on ||
+               fx_chorus_wet > 1.0e-4f || fx_flanger_wet > 1.0e-4f ||
+               fx_tremolo_depth > 1.0e-4f ||
+               fx_octave_sub_gain > 1.0e-4f || fx_octave_up_gain > 1.0e-4f;
+  if (!(p.delay_on || p.echo_on || p.reverb_on || mod_active)) {
     fx_post_env = peak > fx_post_env ? peak : fx_post_env * 0.90f;
     return;
   }
@@ -391,8 +513,103 @@ void nam_fx_process_post(float *buf, int frames)
   rev_damp = 0.15f + 0.70f * (float)vd_clamp((float)p.reverb_damp * 0.001f, 0.0f, 1.0f);
   rev_mix = (float)vd_clamp((float)p.reverb_mix * 0.001f, 0.0f, 1.0f);
 
+  /* Modulation values are smoothed per block. The taps scale with the host
+   * sample rate just like the bar-fly chorus / flanger reference. */
+  ratio = fx_sr / 48000.0f;
+  mod_retain = vd_coef(0.020f, fx_sr);
+  chorus_wet_t = p.chorus_on ? (float)p.chorus_mix * 0.001f * 0.85f : 0.0f;
+  chorus_depth_t = (float)vd_clamp((float)p.chorus_depth * 0.001f, 0.0f, 1.0f);
+  chorus_rate = (float)vd_clamp((float)p.chorus_rate * 0.001f, 0.1f, 5.0f) / fx_sr;
+  chorus_base = 610.0f * ratio;
+  flanger_wet_t = p.flanger_on ? (float)p.flanger_mix * 0.001f : 0.0f;
+  flanger_depth_t = (float)vd_clamp((float)p.flanger_depth * 0.001f, 0.0f, 1.0f);
+  flanger_rate = (float)vd_clamp((float)p.flanger_rate * 0.001f, 0.05f, 8.0f) / fx_sr;
+  flanger_fb = 0.22f + 0.30f * flanger_depth_t;
+  trem_depth_t = p.tremolo_on ? (float)p.tremolo_depth * 0.001f : 0.0f;
+  trem_rate = (float)vd_clamp((float)p.tremolo_rate * 0.001f, 0.1f, 12.0f) / fx_sr;
+  oct_sub_t = p.octave_on ? (float)p.octave_sub * 0.001f * (float)p.octave_mix * 0.001f : 0.0f;
+  oct_up_t = p.octave_on ? (float)p.octave_up * 0.001f * (float)p.octave_mix * 0.001f : 0.0f;
+  oct_sub_ret = vd_coef(0.15915494f / 700.0f, fx_sr);
+  oct_up_ret = vd_coef(0.15915494f / 3200.0f, fx_sr);
+  oct_dc_r = vd_coef(0.15915494f / 70.0f, fx_sr);
+  oct_env_ret = vd_coef(0.080f, fx_sr);
+
   for (i = 0; i < frames; i++) {
     float x = fx_limit(buf[i]), y = x;
+
+    /* Mono octaver first: a hysteresis comparator toggles a divide-by-two
+     * square for the sub voice; full-wave rectification plus DC blocking gives
+     * the upper octave. Both fade in/out with smoothed gains. */
+    if (mod_active) {
+      float ax = vd_absf(x), sub, up, rect;
+      fx_chorus_wet = fx_smooth(fx_chorus_wet, chorus_wet_t, mod_retain);
+      fx_chorus_depth = fx_smooth(fx_chorus_depth, chorus_depth_t, mod_retain);
+      fx_flanger_wet = fx_smooth(fx_flanger_wet, flanger_wet_t, mod_retain);
+      fx_flanger_depth = fx_smooth(fx_flanger_depth, flanger_depth_t, mod_retain);
+      fx_tremolo_depth = fx_smooth(fx_tremolo_depth, trem_depth_t, mod_retain);
+      fx_octave_sub_gain = fx_smooth(fx_octave_sub_gain, oct_sub_t, mod_retain);
+      fx_octave_up_gain = fx_smooth(fx_octave_up_gain, oct_up_t, mod_retain);
+
+      fx_octave_env = ax > fx_octave_env ? ax : fx_octave_env * oct_env_ret;
+      if (fx_octave_high) {
+        if (x < -0.020f) fx_octave_high = 0;
+      } else if (x > 0.020f) {
+        fx_octave_high = 1;
+        fx_octave_sub_state = -fx_octave_sub_state;
+      }
+      fx_octave_sub_lp = fx_octave_sub_state +
+                         (fx_octave_sub_lp - fx_octave_sub_state) * oct_sub_ret;
+      sub = fx_octave_sub_lp * (float)vd_clamp(fx_octave_env * 2.5f, 0.0f, 1.0f);
+
+      rect = ax;
+      fx_octave_dc_y = rect - fx_octave_dc_x + oct_dc_r * fx_octave_dc_y;
+      fx_octave_dc_x = rect;
+      fx_octave_up_lp = fx_octave_dc_y +
+                        (fx_octave_up_lp - fx_octave_dc_y) * oct_up_ret;
+      up = fx_octave_up_lp * 1.8f;
+
+      x += sub * fx_octave_sub_gain + up * fx_octave_up_gain;
+
+      /* Chorus: two phase-offset taps of the same mono line. */
+      {
+        float d1 = chorus_base + 110.0f * ratio * fx_chorus_depth * vd_sin(fx_chorus_phase);
+        float d2 = 480.0f * ratio + 90.0f * ratio * fx_chorus_depth *
+                   vd_sin(fx_chorus_phase + 0.5f);
+        float t1 = fx_line_read(fx_chorus, NAM_FX_CHORUS_SIZE, fx_chorus_pos, d1);
+        float t2 = fx_line_read(fx_chorus, NAM_FX_CHORUS_SIZE, fx_chorus_pos, d2);
+        float wet = (t1 + t2) * 0.5f;
+        fx_chorus[fx_chorus_pos] = fx_limit(x);
+        fx_chorus_pos++;
+        if (fx_chorus_pos >= NAM_FX_CHORUS_SIZE) fx_chorus_pos = 0;
+        fx_chorus_phase += chorus_rate;
+        if (fx_chorus_phase >= 1.0f) fx_chorus_phase -= 1.0f;
+        x = x * (1.0f - 0.35f * fx_chorus_wet) + wet * fx_chorus_wet;
+      }
+
+      /* Flanger: short feedback comb with a geometric sweep. */
+      {
+        float sweep = 0.5f + 0.5f * vd_sin(fx_flanger_phase);
+        float back = 2.0f * ratio +
+                     (1.0f + 8.0f * fx_flanger_depth * ratio) * sweep;
+        float wet = fx_line_read(fx_flanger, NAM_FX_FLANGER_SIZE, fx_flanger_pos, back);
+        fx_flanger[fx_flanger_pos] = fx_limit(x + wet * flanger_fb);
+        fx_flanger_pos++;
+        if (fx_flanger_pos >= NAM_FX_FLANGER_SIZE) fx_flanger_pos = 0;
+        fx_flanger_phase += flanger_rate;
+        if (fx_flanger_phase >= 1.0f) fx_flanger_phase -= 1.0f;
+        x += (wet - x) * fx_flanger_wet;
+      }
+
+      /* Tremolo: depth-scaled sine / triangle / square. */
+      {
+        float s = 0.5f + 0.5f * fx_trem_wave(fx_tremolo_phase, p.tremolo_shape);
+        x *= 1.0f - fx_tremolo_depth * (1.0f - s);
+        fx_tremolo_phase += trem_rate;
+        if (fx_tremolo_phase >= 1.0f) fx_tremolo_phase -= 1.0f;
+      }
+    }
+
+    y = x;
 
     if (p.delay_on) {
       float echo = fx_delay[fx_delay_pos];

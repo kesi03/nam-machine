@@ -18,7 +18,13 @@ enum {
   NAM_CFG_G_BODY_ON = 1u << 10, NAM_CFG_G_BODY_TYPE = 1u << 11,
   NAM_CFG_G_BODY_MIX = 1u << 12
 };
-#define NAM_CFG_FX_BIT(i) (1u << (i))   /* NAM_RIG_* index, 0..24 */
+/* Instrument presets may supply a character EQ, so explicit config EQ keys
+ * must be distinguishable from the parser's neutral defaults. */
+enum {
+  NAM_CFG_EQ_BASS = 1u << 0, NAM_CFG_EQ_MID = 1u << 1,
+  NAM_CFG_EQ_TREBLE = 1u << 2, NAM_CFG_EQ_ON = 1u << 3
+};
+#define NAM_CFG_FX_BIT(i) (1ULL << (i))  /* NAM_RIG_* index, 0..59 */
 enum {
   NAM_CFG_SLAP_ON = 1u << 0, NAM_CFG_SLAP_PROBABILITY = 1u << 1,
   NAM_CFG_SLAP_LEVEL = 1u << 2, NAM_CFG_SLAP_TONE = 1u << 3
@@ -38,8 +44,10 @@ typedef struct {
    * so old config files keep working; their removed nested fx keys are ignored. */
   float eq[3];          /* bass, mid, treble in dB */
   int eq_on;
+  unsigned int has_eq;  /* NAM_CFG_EQ_* presence bits */
   /* Flat fx object, in the fixed effects.h order and DAW parameter units.
-   * NAM_RIG_* entries hold Echo and Body Resonator after the original FX. */
+   * 0..24 are 1.8.x (Echo/Body/style/slap); 25..43 are the 1.9 wah, Leslie
+   * and low-CPU controls; 44..59 are the 1.10 modulation and octaver controls. */
   int fx[NAM_RIG_COUNT];
   /* Style preset name/index; Custom (0) leaves the rig as stored. */
   int style;
@@ -58,7 +66,8 @@ typedef struct {
   float body_mix;            /* 0..1 */
   /* Upright body knock, in DAW units: on 0/1, probability/level thousandths. */
   int slap_on, slap_probability, slap_level, slap_tone;
-  unsigned int has_guitar, has_fx, has_slap;
+  unsigned int has_guitar, has_slap;
+  uint64_t has_fx;              /* one presence bit per NAM_RIG_* index */
 } nam_chain_cfg;
 
 /* 0 = ok, -1 = invalid config. */

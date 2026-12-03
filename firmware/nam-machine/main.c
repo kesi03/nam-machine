@@ -31,7 +31,14 @@ VIBE_PARALLEL_AUDIO
  * The 96 kHz budget is half as large because the block arrives twice as often. */
 #define DSP_BUDGET_48K 32000
 
-enum { UI_TONE, UI_SOURCE, UI_CHAIN, UI_FX, UI_BROWSER };
+/* Bass instruments get a deliberately dark, heavy character EQ whenever the
+ * Instrument selector chooses Bass or Upright Bass. Raw EQ units are dB x10. */
+#define NAM_BASS_EQ_BASS   180
+#define NAM_BASS_EQ_MID    -90
+#define NAM_BASS_EQ_TREBLE -140
+#define NAM_IS_BASS_TYPE(t) ((t) == NAM_GUITAR_TYPE_BASS || (t) == NAM_GUITAR_TYPE_UPRIGHT)
+
+enum { UI_PRESETS, UI_TONE, UI_SOURCE, UI_CHAIN, UI_FX, UI_BROWSER };
 enum { L_IDLE, L_STAT, L_READ, L_APPLY, L_CLEAR };
 enum { LK_MODEL, LK_CONFIG };
 enum { UP_IDLE, UP_DATA };
@@ -41,19 +48,22 @@ enum {
   ED_STYLE_PRESET = 4
 };
 
-/* Focus ids for the seven-pedal FX page. Pedals, footswitches and the four
+/* Focus ids for the eight-pedal FX page. Pedals, footswitches and the four
  * controls of the selected pedal are separate, DATA-walkable items. */
 #define FX_FOCUS_PEDAL   60
-#define FX_FOCUS_PANIC   67
+#define FX_FOCUS_PANIC   68
 #define FX_FOCUS_SWITCH  70
 #define FX_FOCUS_CTL     80
-#define FX_PEDALS        7
+#define FX_PEDALS        8   /* physical device grid */
+#define FX_EFFECTS       12  /* FX_PEDALS plus Tremolo, Chorus, Flanger, Octave */
 
 /* DAW / Editor parameter ids. EQ keeps its original indices; input_source is 13
  * after the old FX removal. Guitar-source parameters 14-18 and bass_style 19
  * are appended after it so existing DAW automation keeps its index. The guitar
  * rig FX keep 20-36, pickup 37-39, then Echo/Body 40-47, style 48, the resonant
- * pickup voice 49 and Upright slap 50-53 are appended. Never reorder ids. */
+ * pickup voice 49 and Upright slap 50-53 are appended. The full wah and Leslie
+ * controls are appended at 54-72, then the 1.10 modulation and octaver pedals
+ * at 73-88. Never reorder ids. */
 enum {
   P_SLOT_LEVEL = 0,
   P_SLOT_BYPASS = NAM_SLOTS,
@@ -94,10 +104,24 @@ enum {
   P_BODY_ON = P_RIG_FIRST + (NAM_RIG_BODY_ON - NAM_FX_COUNT),
   P_BODY_TYPE = P_RIG_FIRST + (NAM_RIG_BODY_TYPE - NAM_FX_COUNT),
   P_BODY_MIX = P_RIG_FIRST + (NAM_RIG_BODY_MIX - NAM_FX_COUNT),
-  P_STYLE = P_RIG_FIRST + (NAM_RIG_COUNT - NAM_FX_COUNT),
+  P_STYLE = P_RIG_FIRST + (NAM_RIG_V1_COUNT - NAM_FX_COUNT),
   P_PICKUP_VOICE,
   P_SLAP_ON, P_SLAP_PROBABILITY, P_SLAP_LEVEL, P_SLAP_TONE,
-  P_COUNT
+  /* 1.9 additions: fixed indices 54-72, mapped to g_fx[25..43]. */
+  P_NEW_FIRST = P_SLAP_TONE + 1,
+  P_WAH_MODE = P_NEW_FIRST,
+  P_WAH_VOICING, P_WAH_SHAPE, P_WAH_SPEED, P_WAH_RES,
+  P_WAH_LOW, P_WAH_HIGH, P_WAH_ATTACK, P_WAH_RELEASE, P_WAH_HOLD,
+  P_WAH_DRIVE, P_WAH_MIX,
+  P_LESLIE_ON, P_LESLIE_SPEED, P_LESLIE_RAMP, P_LESLIE_BALANCE,
+  P_LESLIE_DEPTH, P_LESLIE_DRIVE,
+  P_LOW_CPU,
+  /* 1.10 additions: fixed indices 73-88. */
+  P_TREMOLO_ON, P_TREMOLO_DEPTH, P_TREMOLO_RATE, P_TREMOLO_SHAPE,
+  P_CHORUS_ON, P_CHORUS_MIX, P_CHORUS_RATE, P_CHORUS_DEPTH,
+  P_FLANGER_ON, P_FLANGER_MIX, P_FLANGER_RATE, P_FLANGER_DEPTH,
+  P_OCTAVE_ON, P_OCTAVE_SUB, P_OCTAVE_UP, P_OCTAVE_MIX,
+  P_COUNT = P_NEW_FIRST + (NAM_RIG_COUNT - NAM_RIG_V1_COUNT)
 };
 #define P_EQ_FIRST P_EQ_BASS
 #define P_EQ_LAST  P_EQ_ON
@@ -108,7 +132,8 @@ enum {
 #define P_PICKUP_FIRST P_PICKUP_MODE
 #define P_PICKUP_LAST  P_PICKUP_HUMBUCKER
 #define P_PICKUP_N     (P_PICKUP_LAST - P_PICKUP_FIRST + 1)
-#define P_RIG_LAST     (P_RIG_FIRST + NAM_RIG_COUNT - NAM_FX_COUNT - 1)
+#define P_RIG_LAST     (P_RIG_FIRST + NAM_RIG_V1_COUNT - NAM_FX_COUNT - 1)
+#define P_NEW_LAST     (P_COUNT - 1)
 #define P_SLAP_FIRST   P_SLAP_ON
 #define P_SLAP_LAST    P_SLAP_TONE
 #define P_SLAP_N       (P_SLAP_LAST - P_SLAP_FIRST + 1)
@@ -132,6 +157,7 @@ enum {
 #define C_REVERB 0xB794F6
 #define C_ECHO   0xF59E0B
 #define C_BODY   0x34D399
+#define C_LESLIE 0xF97316
 #define C_STYLE  0xF472B6
 #define C_PICKUP 0xF472B6
 #define C_SLAP   0xD9A066
@@ -170,7 +196,7 @@ static int g_eq[P_COUNT - P_EQ_FIRST];
  * indices, damping/brightness/level in thousandths. */
 static int g_guitar[P_GUITAR_N];
 /* FX and rig parameters in effects.h order, scaled as the DAW parameters.
- * 0..16 are the original FX; NAM_RIG_* holds Echo and Body after them. */
+ * 0..24 are the 1.8.x rig; 25..43 hold the appended 1.9 controls. */
 static int g_fx[NAM_RIG_COUNT];
 /* Output pickup blend, tone and humbucker, indexed by id - P_PICKUP_FIRST. */
 static int g_pickup[P_PICKUP_N];
@@ -179,7 +205,7 @@ static int g_style, g_pickup_voice;
 static int g_slap[P_SLAP_N];
 
 /* Control-flow-only UI state. */
-static int ui_mode = UI_TONE, sel_slot, sel_entry, help;
+static int ui_mode = UI_PRESETS, sel_slot, sel_entry, help;
 static int sel_band, sel_source, sel_fx, sel_fx_ctl;
 static char status[128];
 static char cur_dir[VIBE_MEDIA_PATH];
@@ -231,12 +257,14 @@ static char savebuf[4096];
  * host folder picker followed by the firmware's own media browser. */
 static const vibe_card EDITOR_CARDS[] = {
   { "PARAMETERS", 12, "Use PICK FOLDER, then load .nam/.wav/.json from the device MEDIA page. Direct .nam/.wav/.zip upload needs CUSTOM." },
-  { "INSTRUMENT", 6, "Guitar / Bass / 12 String / Mandolin / Upright Bass. Bass Style adds Thumb, 2 Finger and Slap; Upright Bass is the short 50s rockabilly voice. Both basses play an octave below the keys." },
-  { "SLAP", 4, "Upright Bass only: hard notes can add a short filtered-noise knock through 90, 180 and 350 Hz body modes. Probability, level and Warm / Woody / Tight colour the transient before pickup simulation." },
-  { "FX", 12, "Gate, compressor and auto-wah run before EQ and the four NAM/IR slots; Delay, Echo and algorithmic reverb follow them. PANIC switches all seven effects off without touching EQ or the slots." },
+  { "INSTRUMENT", 6, "Guitar / Bass / 12 String / Mandolin / Upright Bass. Bass Style adds Thumb, 2 Finger and Slap; Upright Bass is a deep 50s rockabilly voice. Both basses play an octave below the keys with darker, thicker strings and a longer pitch-scaled release." },
+  { "SLAP", 4, "Hard notes on Upright Bass add a wooden knock through 90, 180 and 350 Hz body modes; on Bass they add a brighter roundwound pop. Probability, level and Warm / Woody / Tight colour the transient before pickup simulation." },
+  { "FX", 12, "Gate, compressor and the full wah engine run before EQ and the four NAM/IR slots; Tremolo, Chorus, Flanger and the mono Octaver follow, then Delay, Echo and algorithmic reverb and an optional stereo Leslie. PANIC switches every effect off without touching EQ or the slots. LOW CPU uses the lean wah path and bypasses the Leslie." },
+  { "WAH", 12, "Sweep, Envelope, Touch, Talk, Pedal or Off. Crybaby / Vox / Bass voicings, four sweep shapes, resonance, low / high range, envelope attack / release / hold, drive and mix. The original Wah On / Sensitivity / Depth remain live aliases." },
+  { "LESLIE", 6, "Stereo dual-rotor cabinet after Reverb. Stop, Slow, Medium or Fast with adjustable ramp, horn / bass balance, Doppler depth and horn drive. Off by default; LOW CPU bypasses it completely." },
   { "INPUT", 6, "AUTO uses keys when you play and switches to the host audio input (sidechain in the VST) when it receives audio. EXTERNAL / KEYS force one." },
   { "PICKUP", 4, "Bridge / middle / neck taps feed a resonant pickup voice and tone control before the NAM/IR slots. The voice sets the resonant peak and cable low-pass; humbucker adds a darker blend." },
-  { "STYLE", 3, "Style presets set the instrument, pickup voice and body plus Gate, Compressor, Auto-Wah, Delay, Echo and Reverb. Custom leaves the current rig untouched; EQ and NAM/IR slots are never replaced." }
+  { "STYLE", 3, "Legacy styles set tone and FX but leave EQ alone. Instrument presets 9-18 set Instrument, Bass Style, pickup/body, FX and a character EQ (bass-heavy for basses); bass presets turn Delay and Echo off. Jazz Solo Octave adds the upper octave; Double Bass Octave adds the sub octave. No preset replaces the NAM/IR slots, full Wah, Leslie or Low CPU." }
 };
 static const char *PARAM_GROUPS[P_COUNT];  /* filled in init: one card per parameter */
 
@@ -259,9 +287,19 @@ static const char *const ECHO_MODES[] = { "Analogue", "Tape" };
 static const char *const BODY_TYPES[] = { "Electric", "Semi-Hollow", "Acoustic" };
 static const char *const SLAP_TONES[] = { "Warm", "Woody", "Tight" };
 static const char *const STYLE_NAMES[] = {
-  "Custom", "Clean", "Blues", "Rock", "Jazz", "Funk", "Country", "Metal", "Acoustic"
+  "Custom", "Clean", "Blues", "Rock", "Jazz", "Funk", "Country", "Metal", "Acoustic",
+  "Jazz Double Bass", "Rockabilly Double Bass", "Memphis Electric Bass",
+  "Motown Electric Bass", "Rock Bass", "Funk Bass", "Acoustic Guitar", "Electric Guitar",
+  "Jazz Solo Octave", "Double Bass Octave"
 };
 static const char *const DELAY_PRESETS[] = { "Slapback", "Analog", "Tape" };
+static const char *const WAH_MODES[] = {
+  "Off", "Sweep", "Envelope", "Touch", "Talk", "Pedal"
+};
+static const char *const WAH_VOICINGS[] = { "Crybaby", "Vox", "Bass" };
+static const char *const WAH_SHAPES[] = { "Sine", "Triangle", "Saw", "Square" };
+static const char *const TREMOLO_SHAPES[] = { "Sine", "Triangle", "Square" };
+static const char *const LESLIE_SPEEDS[] = { "Stop", "Slow", "Medium", "Fast" };
 #define PLEVEL(n) { "slot" #n "_level", "Slot " #n " Level", 0.0f, 2.0f, 1.0f, "", 0, 0 }
 #define PBYPASS(n) { "slot" #n "_bypass", "Slot " #n " Bypass", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF }
 static const vibe_param PARAMS[] = {
@@ -307,12 +345,47 @@ static const vibe_param PARAMS[] = {
   { "body_on", "Body Resonator", 0.0f, 1.0f, 1.0f, "", 2, ON_OFF },
   { "body_type", "Body Type", 0.0f, 2.0f, 0.0f, "", 3, BODY_TYPES },
   { "body_mix", "Body Mix", 0.0f, 1.0f, 0.20f, "", 0, 0 },
-  { "style_preset", "Style Preset", 0.0f, 8.0f, 0.0f, "", 9, STYLE_NAMES },
+  { "style_preset", "Style Preset", 0.0f, (float)NAM_STYLE_COUNT - 1.0f, 0.0f, "", NAM_STYLE_COUNT, STYLE_NAMES },
   { "pickup_voice", "Pickup Voice", 0.0f, 3.0f, 0.0f, "", 4, PICKUP_VOICES },
   { "slap_on", "Upright Slap", 0.0f, 1.0f, 1.0f, "", 2, ON_OFF },
   { "slap_probability", "Slap Probability", 0.0f, 1.0f, 0.20f, "", 0, 0 },
   { "slap_level", "Slap Level", 0.0f, 1.0f, 0.25f, "", 0, 0 },
-  { "slap_tone", "Slap Tone", 0.0f, 2.0f, 0.0f, "", 3, SLAP_TONES }
+  { "slap_tone", "Slap Tone", 0.0f, 2.0f, 0.0f, "", 3, SLAP_TONES },
+  { "wah_mode", "Wah Mode", 0.0f, 5.0f, 2.0f, "", 6, WAH_MODES },
+  { "wah_voicing", "Wah Voicing", 0.0f, 2.0f, 0.0f, "", 3, WAH_VOICINGS },
+  { "wah_shape", "Sweep Shape", 0.0f, 3.0f, 0.0f, "", 4, WAH_SHAPES },
+  { "wah_speed", "Wah Speed", 0.1f, 10.0f, 2.4f, "Hz", 0, 0 },
+  { "wah_res", "Wah Resonance", 0.7f, 12.0f, 5.5f, "", 0, 0 },
+  { "wah_low", "Wah Low", 100.0f, 7000.0f, 330.0f, "Hz", 0, 0 },
+  { "wah_high", "Wah High", 800.0f, 12000.0f, 3400.0f, "Hz", 0, 0 },
+  { "wah_attack", "Wah Attack", 1.0f, 200.0f, 12.0f, "ms", 0, 0 },
+  { "wah_release", "Wah Release", 20.0f, 1000.0f, 180.0f, "ms", 0, 0 },
+  { "wah_hold", "Wah Hold", 0.0f, 500.0f, 120.0f, "ms", 0, 0 },
+  { "wah_drive", "Wah Drive", 0.0f, 1.0f, 0.2f, "", 0, 0 },
+  { "wah_mix", "Wah Mix", 0.0f, 1.0f, 0.9f, "", 0, 0 },
+  { "leslie_on", "Leslie", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "leslie_speed", "Rotor Speed", 0.0f, 3.0f, 1.0f, "", 4, LESLIE_SPEEDS },
+  { "leslie_ramp", "Rotor Ramp", 0.05f, 10.0f, 1.5f, "s", 0, 0 },
+  { "leslie_balance", "Horn / Bass", 0.0f, 1.0f, 0.55f, "", 0, 0 },
+  { "leslie_depth", "Rotor Depth", 0.0f, 1.0f, 0.75f, "", 0, 0 },
+  { "leslie_drive", "Horn Drive", 0.0f, 1.0f, 0.25f, "", 0, 0 },
+  { "low_cpu", "Low CPU", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "tremolo_on", "Tremolo", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "tremolo_depth", "Tremolo Depth", 0.0f, 1.0f, 0.55f, "", 0, 0 },
+  { "tremolo_rate", "Tremolo Rate", 0.1f, 12.0f, 5.2f, "Hz", 0, 0 },
+  { "tremolo_shape", "Tremolo Shape", 0.0f, 2.0f, 0.0f, "", 3, TREMOLO_SHAPES },
+  { "chorus_on", "Chorus", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "chorus_mix", "Chorus Mix", 0.0f, 1.0f, 0.45f, "", 0, 0 },
+  { "chorus_rate", "Chorus Rate", 0.1f, 5.0f, 0.45f, "Hz", 0, 0 },
+  { "chorus_depth", "Chorus Depth", 0.0f, 1.0f, 0.55f, "", 0, 0 },
+  { "flanger_on", "Flanger", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "flanger_mix", "Flanger Mix", 0.0f, 1.0f, 0.50f, "", 0, 0 },
+  { "flanger_rate", "Flanger Rate", 0.05f, 8.0f, 0.35f, "Hz", 0, 0 },
+  { "flanger_depth", "Flanger Depth", 0.0f, 1.0f, 0.55f, "", 0, 0 },
+  { "octave_on", "Octaver", 0.0f, 1.0f, 0.0f, "", 2, ON_OFF },
+  { "octave_sub", "Sub Octave", 0.0f, 1.0f, 0.60f, "", 0, 0 },
+  { "octave_up", "Upper Octave", 0.0f, 1.0f, 0.45f, "", 0, 0 },
+  { "octave_mix", "Octave Mix", 0.0f, 1.0f, 0.70f, "", 0, 0 }
 };
 
 static const char *const HELP[] = {
@@ -323,15 +396,19 @@ static const char *const HELP[] = {
   "K2 SOURCE", "cycle string type", "K3 / K4", "nudge the selected value",
   "KNOBS 1-3", "EQ / source / slot values", "KNOB A", "cycle pages",
   "DATA / ENC", "adjust the selected value", "LEFT / RIGHT", "move the selection",
-  "SLOTS PAGE", "F1-F6 pick a slot / page", "FX PAGE", "seven coloured pedals",
-  "F1-F6 FX", "select gate / comp / wah / delay / reverb / echo", "K1 FX", "select BODY pedal",
+  "SLOTS PAGE", "F1-F6 pick a slot / page", "FX PAGE", "eight coloured pedals",
+  "F1-F6 FX", "select gate / comp / wah / delay / reverb / echo", "K1 FX", "cycle BODY / LESLIE",
   "F6 FX", "select ECHO pedal", "K2 FX", "cycle delay preset",
-  "K6 FX", "PANIC: all seven FX off",
-  "VE_1-4 FX", "selected pedal controls", "PANIC", "all seven FX off",
+  "K6 FX", "PANIC: all FX off",
+  "VE_1-4 FX", "selected pedal controls", "PANIC", "all FX off",
   "PICKUP", "bridge / middle / neck taps", "PICKUP VOICE", "single coil / P90 / humbucker / hot",
   "PICKUP TONE", "500 Hz - 12 kHz", "BODY", "four resonant modes before the pickup",
-  "SLAP", "upright only: soft noise knock on hard notes",
+  "BASS", "octave below keys: thick dark strings with a long tail",
+  "BASS STYLE", "thumb / 2 finger / slap / upright",
+  "SLAP", "hard notes: woody upright knock / electric pop",
   "SLAP TONE", "Warm / Woody / Tight fingerboard colour",
+  "STYLE 0-8", "legacy styles: EQ stays untouched",
+  "STYLE 9-16", "instrument presets set FX and character EQ",
   "RETURN", "back one level / close help", "HOME", "this overview",
   "REC / STOP / PLAY", "reset / chain off / chain on",
   "KEYS / PADS", "pluck the built-in strings", "input_source", "0 = auto / 1 = host audio in / 2 = keys"
@@ -607,7 +684,7 @@ static void dsp_update_limit(void)
 
 /* ---- post-chain 3-band EQ --------------------------------------------------- */
 
-static const int EQ_MIN[4] = { -180, -180, -180, 1 };
+static const int EQ_MIN[4] = { -180, -180, -180, 0 };
 static const int EQ_MAX[4] = { 180, 180, 180, 1 };
 static const int EQ_SCALE[4] = { 10, 10, 10, 1 };
 
@@ -702,6 +779,23 @@ static int guitar_scaled(int id, float value)
   return (int)(value * ((k < 2 || k == 5) ? 1.0f : 1000.0f) + 0.5f);
 }
 
+/* Selecting a bass instrument from the Editor, DAW or device sets its character
+ * EQ. A style patch still applies its own EQ first, and explicit config tone
+ * keys are written afterwards, so they always win. */
+static void apply_bass_instrument_eq(void)
+{
+  set_eq_param(P_EQ_BASS, NAM_BASS_EQ_BASS);
+  set_eq_param(P_EQ_MID, NAM_BASS_EQ_MID);
+  set_eq_param(P_EQ_TREBLE, NAM_BASS_EQ_TREBLE);
+  set_eq_param(P_EQ_ON, 1);
+}
+
+static void set_instrument_type(int type)
+{
+  set_guitar_param(P_STRING_TYPE, type);
+  if (NAM_IS_BASS_TYPE(type)) apply_bass_instrument_eq();
+}
+
 static void apply_guitar_cfg(const nam_chain_cfg *c)
 {
   int styled;
@@ -710,7 +804,7 @@ static void apply_guitar_cfg(const nam_chain_cfg *c)
   /* With a real style patch, an omitted key must inherit the preset instead of
    * the parser's hardcoded fallback. Custom keeps the old default behaviour. */
   if (!styled || (c->has_guitar & NAM_CFG_G_TYPE))
-    set_guitar_param(P_STRING_TYPE, c->guitar_type);
+    set_instrument_type(c->guitar_type);
   if (!styled || (c->has_guitar & NAM_CFG_G_PICK))
     set_guitar_param(P_PICK_POSITION, c->guitar_pick);
   if (!styled || (c->has_guitar & NAM_CFG_G_DAMPING))
@@ -817,24 +911,43 @@ static void apply_slap_cfg(const nam_chain_cfg *c)
 
 static const int FX_MIN[NAM_RIG_COUNT] = {
   0, -600, 0, -360, 10, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0,
-  0, 0, 20, 0, 0, 0, 0, 0
+  0, 0, 20, 0, 0, 0, 0, 0,
+  /* 1.9: mode/choices are integers; Hz, ms and seconds are x1000. */
+  0, 0, 0, 100, 700, 100000, 800000, 1000, 20000, 0, 0, 0,
+  0, 0, 50, 0, 0, 0, 0,
+  /* 1.10: tremolo, chorus, flanger, octaver. */
+  0, 0, 100, 0, 0, 0, 100, 0, 0, 0, 50, 0, 0, 0, 0, 0
 };
 static const int FX_MAX[NAM_RIG_COUNT] = {
   1, 0, 1, 0, 100, 1, 1000, 1000, 1, 1000, 900, 600, 2, 1, 1000, 1000, 1000,
-  1, 1, 600, 900, 1000, 1, 2, 1000
+  1, 1, 600, 900, 1000, 1, 2, 1000,
+  5, 2, 3, 10000, 12000, 7000000, 12000000, 200000, 1000000, 500000, 1000, 1000,
+  1, 3, 10000, 1000, 1000, 1000, 1,
+  1, 1000, 12000, 2, 1, 1000, 5000, 1000, 1, 1000, 8000, 1000,
+  1, 1000, 1000, 1000
 };
 static const int FX_SCALE[NAM_RIG_COUNT] = {
   1, 10, 1, 10, 10, 1, 1000, 1000, 1, 1000, 1000, 1, 1, 1, 1000, 1000, 1000,
-  1, 1, 1, 1000, 1000, 1, 1, 1000
+  1, 1, 1, 1000, 1000, 1, 1, 1000,
+  1, 1, 1, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+  1, 1, 1000, 1000, 1000, 1000, 1,
+  1, 1000, 1000, 1, 1, 1000, 1000, 1000, 1, 1000, 1000, 1000,
+  1, 1000, 1000, 1000
 };
 static const float FX_STEP[NAM_RIG_COUNT] = {
   1.0f, 1.0f, 1.0f, 1.0f, 0.1f, 1.0f, 0.01f, 0.01f, 1.0f, 0.01f,
   0.01f, 5.0f, 1.0f, 1.0f, 0.01f, 0.01f, 0.01f,
-  1.0f, 1.0f, 5.0f, 0.01f, 0.01f, 1.0f, 1.0f, 0.01f
+  1.0f, 1.0f, 5.0f, 0.01f, 0.01f, 1.0f, 1.0f, 0.01f,
+  1.0f, 1.0f, 1.0f, 0.05f, 0.1f, 10.0f, 10.0f, 1.0f, 5.0f, 5.0f, 0.01f, 0.01f,
+  1.0f, 1.0f, 0.05f, 0.01f, 0.01f, 0.01f, 1.0f,
+  1.0f, 0.01f, 0.01f, 1.0f, 1.0f, 0.01f, 0.01f, 0.01f,
+  1.0f, 0.01f, 0.01f, 0.01f, 1.0f, 0.01f, 0.01f, 0.01f
 };
 static int fx_defaults[NAM_RIG_COUNT];
-static const int FX_ON_PARAM[7] = {
-  P_GATE_ON, P_COMP_ON, P_WAH_ON, P_DELAY_ON, P_REVERB_ON, P_ECHO_ON, P_BODY_ON
+static const int FX_ON_PARAM[FX_EFFECTS] = {
+  P_GATE_ON, P_COMP_ON, P_WAH_ON, P_DELAY_ON, P_REVERB_ON, P_ECHO_ON,
+  P_BODY_ON, P_LESLIE_ON,
+  P_TREMOLO_ON, P_CHORUS_ON, P_FLANGER_ON, P_OCTAVE_ON
 };
 static const char *const FX_KEYS[NAM_RIG_COUNT] = {
   "gate_on", "gate_threshold", "comp_on", "comp_threshold", "comp_ratio",
@@ -842,43 +955,69 @@ static const char *const FX_KEYS[NAM_RIG_COUNT] = {
   "delay_feedback", "delay_time", "delay_preset", "reverb_on", "reverb_room",
   "reverb_damp", "reverb_mix",
   "echo_on", "echo_mode", "echo_time", "echo_feedback", "echo_mix",
-  "body_on", "body_type", "body_mix"
+  "body_on", "body_type", "body_mix",
+  "wah_mode", "wah_voicing", "wah_shape", "wah_speed", "wah_res",
+  "wah_low", "wah_high", "wah_attack", "wah_release", "wah_hold",
+  "wah_drive", "wah_mix",
+  "leslie_on", "leslie_speed", "leslie_ramp", "leslie_balance",
+  "leslie_depth", "leslie_drive", "low_cpu",
+  "tremolo_on", "tremolo_depth", "tremolo_rate", "tremolo_shape",
+  "chorus_on", "chorus_mix", "chorus_rate", "chorus_depth",
+  "flanger_on", "flanger_mix", "flanger_rate", "flanger_depth",
+  "octave_on", "octave_sub", "octave_up", "octave_mix"
 };
-static const char *const FX_PEDAL_NAME[7] = {
-  "GATE", "COMP", "WAH", "DELAY", "REVERB", "ECHO", "BODY"
+static const char *const FX_PEDAL_NAME[FX_PEDALS] = {
+  "GATE", "COMP", "WAH", "DELAY", "REVERB", "ECHO", "BODY", "LESLIE"
 };
-static const uint32_t FX_PEDAL_COLOR[7] = {
-  C_GATE, C_COMP, C_WAH, C_DELAY, C_REVERB, C_ECHO, C_BODY
+static const uint32_t FX_PEDAL_COLOR[FX_PEDALS] = {
+  C_GATE, C_COMP, C_WAH, C_DELAY, C_REVERB, C_ECHO, C_BODY, C_LESLIE
 };
-static const int FX_PEDAL_PARAMS[7][4] = {
+static const int FX_PEDAL_PARAMS[FX_PEDALS][4] = {
   { P_GATE_THRESHOLD, -1, -1, -1 },
   { P_COMP_THRESHOLD, P_COMP_RATIO, -1, -1 },
-  { P_WAH_SENSITIVITY, P_WAH_DEPTH, -1, -1 },
+  { P_WAH_MODE, P_WAH_SENSITIVITY, P_WAH_DEPTH, P_LOW_CPU },
   { P_DELAY_MIX, P_DELAY_FEEDBACK, P_DELAY_TIME, P_DELAY_PRESET },
   { P_REVERB_ROOM, P_REVERB_DAMP, P_REVERB_MIX, -1 },
   { P_ECHO_MODE, P_ECHO_TIME, P_ECHO_FEEDBACK, P_ECHO_MIX },
-  { P_BODY_TYPE, P_BODY_MIX, -1, -1 }
+  { P_BODY_TYPE, P_BODY_MIX, -1, -1 },
+  { P_LESLIE_SPEED, P_LESLIE_RAMP, P_LESLIE_BALANCE, P_LESLIE_DEPTH }
 };
-static const char *const FX_PEDAL_CTL_NAME[7][4] = {
+static const char *const FX_PEDAL_CTL_NAME[FX_PEDALS][4] = {
   { "THRESH", "", "", "" },
   { "THRESH", "RATIO", "", "" },
-  { "SENS", "DEPTH", "", "" },
+  { "MODE", "SENS", "DEPTH", "LOW CPU" },
   { "MIX", "FDBK", "TIME", "PRESET" },
   { "ROOM", "DAMP", "MIX", "" },
   { "MODE", "TIME", "FDBK", "MIX" },
-  { "TYPE", "MIX", "", "" }
+  { "TYPE", "MIX", "", "" },
+  { "SPEED", "RAMP", "HORN", "DEPTH" }
 };
-static const int FX_PEDAL_COUNT[7] = { 1, 2, 2, 4, 3, 4, 2 };
+static const int FX_PEDAL_COUNT[FX_PEDALS] = { 1, 2, 4, 4, 3, 4, 2, 4 };
 
 static int rig_index(int id)
 {
   return id >= P_RIG_FIRST && id <= P_RIG_LAST ? id - P_RIG_FIRST + NAM_FX_COUNT : -1;
 }
 
+static int new_index(int id)
+{
+  return id >= P_NEW_FIRST && id <= P_NEW_LAST ? id - P_NEW_FIRST + NAM_RIG_V1_COUNT : -1;
+}
+
 static int fx_index(int id)
 {
   int k = id >= P_FX_FIRST && id <= P_FX_LAST ? id - P_FX_FIRST : -1;
-  return k >= 0 ? k : rig_index(id);
+  if (k >= 0) return k;
+  k = rig_index(id);
+  return k >= 0 ? k : new_index(id);
+}
+
+/* effects.h rig index -> stable DAW parameter id, including the 1.9 tail. */
+static int fx_param_id(int k)
+{
+  if (k < NAM_FX_COUNT) return P_FX_FIRST + k;
+  if (k < NAM_RIG_V1_COUNT) return P_RIG_FIRST + k - NAM_FX_COUNT;
+  return P_NEW_FIRST + k - NAM_RIG_V1_COUNT;
 }
 
 static void fx_sync(void)
@@ -909,6 +1048,44 @@ static void fx_sync(void)
   p.body_on = aget(&g_fx[NAM_RIG_BODY_ON]);
   p.body_type = aget(&g_fx[NAM_RIG_BODY_TYPE]);
   p.body_mix = aget(&g_fx[NAM_RIG_BODY_MIX]);
+  p.tremolo_on = aget(&g_fx[NAM_RIG_TREMOLO_ON]);
+  p.tremolo_depth = aget(&g_fx[NAM_RIG_TREMOLO_DEPTH]);
+  p.tremolo_rate = aget(&g_fx[NAM_RIG_TREMOLO_RATE]);
+  p.tremolo_shape = aget(&g_fx[NAM_RIG_TREMOLO_SHAPE]);
+  p.chorus_on = aget(&g_fx[NAM_RIG_CHORUS_ON]);
+  p.chorus_mix = aget(&g_fx[NAM_RIG_CHORUS_MIX]);
+  p.chorus_rate = aget(&g_fx[NAM_RIG_CHORUS_RATE]);
+  p.chorus_depth = aget(&g_fx[NAM_RIG_CHORUS_DEPTH]);
+  p.flanger_on = aget(&g_fx[NAM_RIG_FLANGER_ON]);
+  p.flanger_mix = aget(&g_fx[NAM_RIG_FLANGER_MIX]);
+  p.flanger_rate = aget(&g_fx[NAM_RIG_FLANGER_RATE]);
+  p.flanger_depth = aget(&g_fx[NAM_RIG_FLANGER_DEPTH]);
+  p.octave_on = aget(&g_fx[NAM_RIG_OCTAVE_ON]);
+  p.octave_sub = aget(&g_fx[NAM_RIG_OCTAVE_SUB]);
+  p.octave_up = aget(&g_fx[NAM_RIG_OCTAVE_UP]);
+  p.octave_mix = aget(&g_fx[NAM_RIG_OCTAVE_MIX]);
+  p.full.low_cpu = aget(&g_fx[NAM_RIG_LOW_CPU]);
+  p.full.wah_on = p.wah_on;
+  p.full.wah_sensitivity = p.wah_sensitivity;
+  p.full.wah_depth = p.wah_depth;
+  p.full.wah_mode = aget(&g_fx[NAM_RIG_WAH_MODE]);
+  p.full.wah_voicing = aget(&g_fx[NAM_RIG_WAH_VOICING]);
+  p.full.wah_shape = aget(&g_fx[NAM_RIG_WAH_SHAPE]);
+  p.full.wah_speed = aget(&g_fx[NAM_RIG_WAH_SPEED]);
+  p.full.wah_res = aget(&g_fx[NAM_RIG_WAH_RES]);
+  p.full.wah_low = aget(&g_fx[NAM_RIG_WAH_LOW]);
+  p.full.wah_high = aget(&g_fx[NAM_RIG_WAH_HIGH]);
+  p.full.wah_attack = aget(&g_fx[NAM_RIG_WAH_ATTACK]);
+  p.full.wah_release = aget(&g_fx[NAM_RIG_WAH_RELEASE]);
+  p.full.wah_hold = aget(&g_fx[NAM_RIG_WAH_HOLD]);
+  p.full.wah_drive = aget(&g_fx[NAM_RIG_WAH_DRIVE]);
+  p.full.wah_mix = aget(&g_fx[NAM_RIG_WAH_MIX]);
+  p.full.les_on = aget(&g_fx[NAM_RIG_LESLIE_ON]);
+  p.full.les_speed = aget(&g_fx[NAM_RIG_LESLIE_SPEED]);
+  p.full.les_ramp = aget(&g_fx[NAM_RIG_LESLIE_RAMP]);
+  p.full.les_balance = aget(&g_fx[NAM_RIG_LESLIE_BALANCE]);
+  p.full.les_depth = aget(&g_fx[NAM_RIG_LESLIE_DEPTH]);
+  p.full.les_drive = aget(&g_fx[NAM_RIG_LESLIE_DRIVE]);
   nam_fx_prepare(&p);
 }
 
@@ -927,7 +1104,14 @@ static void set_fx_param(int id, int v)
   if (k == NAM_FX_GATE_ON || k == NAM_FX_COMP_ON || k == NAM_FX_WAH_ON ||
       k == NAM_FX_DELAY_ON || k == NAM_FX_REVERB_ON ||
       k == NAM_FX_DELAY_PRESET || k == NAM_RIG_ECHO_ON ||
-      k == NAM_RIG_ECHO_MODE || k == NAM_RIG_ECHO_TIME) nam_fx_reset_request();
+      k == NAM_RIG_ECHO_MODE || k == NAM_RIG_ECHO_TIME ||
+      k == NAM_RIG_WAH_MODE || k == NAM_RIG_LESLIE_ON ||
+      k == NAM_RIG_LOW_CPU) nam_fx_reset_request();
+  /* A freshly enabled modulation pedal starts from clean lines, but its own
+   * off fade must not clear Delay / Echo / Reverb tails. */
+  if (v && (k == NAM_RIG_TREMOLO_ON || k == NAM_RIG_CHORUS_ON ||
+            k == NAM_RIG_FLANGER_ON || k == NAM_RIG_OCTAVE_ON))
+    nam_fx_mod_reset_request();
   vibe_param_set(id, (float)v / (float)FX_SCALE[k]);
 }
 
@@ -964,7 +1148,7 @@ static void apply_fx_cfg(const nam_chain_cfg *c)
     int id;
     if (i == NAM_FX_DELAY_PRESET) continue;
     if (styled && !(c->has_fx & NAM_CFG_FX_BIT(i))) continue;
-    id = i < NAM_FX_COUNT ? P_FX_FIRST + i : P_RIG_FIRST + i - NAM_FX_COUNT;
+    id = fx_param_id(i);
     set_fx_param(id, c->fx[i]);
   }
   nam_fx_reset_request();
@@ -998,9 +1182,9 @@ static void set_fx_control(int id, int v)
   else set_fx_param(id, v);
 }
 
-/* Style presets are one-shot control-flow writes: instrument, pickup voice,
- * body, upright slap and every post-instrument effect. They deliberately leave
- * EQ and the four NAM/IR slots alone so a loaded amp/cab is never replaced. */
+/* One-shot control-flow writes: instrument, pickup voice, body, upright slap,
+ * post-instrument effects and, for instrument presets 9+, a character EQ. The
+ * four NAM/IR slots and the full Wah / Leslie / Low CPU controls are untouched. */
 typedef struct {
   int type, pick, damping, brightness, level, style;
   int pickup, voice, tone, humbucker;
@@ -1012,6 +1196,8 @@ typedef struct {
   int delay_on, delay_preset;
   int echo_on, echo_mode, echo_time, echo_feedback, echo_mix;
   int reverb_on, reverb_room, reverb_damp, reverb_mix;
+  int eq_bass, eq_mid, eq_treble, eq_on;  /* raw EQ units: dB x10, on 0/1 */
+  int octave_on, octave_sub, octave_up, octave_mix;
 } nam_style_patch;
 
 static const nam_style_patch STYLE_PATCH[NAM_STYLE_COUNT] = {
@@ -1048,7 +1234,180 @@ static const nam_style_patch STYLE_PATCH[NAM_STYLE_COUNT] = {
   /* Acoustic */ { 2, 1, 650, 750, 1000, 0, 5, 0, 900, 0, 2, 260,
                   1, 200, 250, NAM_SLAP_TONE_WARM,
                   0, -540, 1, -340, 20, 0, 450, 200, 1, 0, 350, 250, 180,
-                  1, 700, 350, 350 }
+                  1, 700, 350, 350 },
+
+  /* Instrument-first presets. Basses turn Delay and Echo off and get a fuller,
+   * darker EQ; no preset touches the slots or the full 1.9 engine. */
+  /* Jazz Double Bass */
+  { .type = NAM_GUITAR_TYPE_UPRIGHT, .pick = 2, .damping = 780,
+    .brightness = 520, .level = 1050, .style = NAM_BASS_STYLE_UPRIGHT,
+    .pickup = NAM_PICKUP_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 650, .humbucker = 0,
+    .body_type = NAM_BODY_ACOUSTIC, .body_mix = 330,
+    .slap_on = 1, .slap_probability = 100, .slap_level = 150,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 0, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -320, .comp_ratio = 18,
+    .wah_on = 0, .wah_sensitivity = 350, .wah_depth = 180,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 350,
+    .echo_feedback = 250, .echo_mix = 120,
+    .reverb_on = 1, .reverb_room = 620, .reverb_damp = 650, .reverb_mix = 180,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Rockabilly Double Bass */
+  { .type = NAM_GUITAR_TYPE_UPRIGHT, .pick = 1, .damping = 720,
+    .brightness = 620, .level = 1100, .style = NAM_BASS_STYLE_SLAP,
+    .pickup = NAM_PICKUP_MIDDLE_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 720, .humbucker = 0,
+    .body_type = NAM_BODY_ACOUSTIC, .body_mix = 400,
+    .slap_on = 1, .slap_probability = 520, .slap_level = 520,
+    .slap_tone = NAM_SLAP_TONE_WOODY,
+    .gate_on = 1, .gate_threshold = -520,
+    .comp_on = 1, .comp_threshold = -260, .comp_ratio = 24,
+    .wah_on = 0, .wah_sensitivity = 450, .wah_depth = 280,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 0, .echo_time = 180,
+    .echo_feedback = 300, .echo_mix = 180,
+    .reverb_on = 1, .reverb_room = 420, .reverb_damp = 520, .reverb_mix = 130,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Memphis Electric Bass */
+  { .type = NAM_GUITAR_TYPE_BASS, .pick = 2, .damping = 660,
+    .brightness = 560, .level = 1050, .style = NAM_BASS_STYLE_FINGERS,
+    .pickup = NAM_PICKUP_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 700, .humbucker = 0,
+    .body_type = NAM_BODY_ELECTRIC, .body_mix = 180,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 200,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 0, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -300, .comp_ratio = 20,
+    .wah_on = 0, .wah_sensitivity = 400, .wah_depth = 220,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 300,
+    .echo_feedback = 250, .echo_mix = 150,
+    .reverb_on = 0, .reverb_room = 400, .reverb_damp = 500, .reverb_mix = 80,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Motown Electric Bass */
+  { .type = NAM_GUITAR_TYPE_BASS, .pick = 1, .damping = 640,
+    .brightness = 600, .level = 1100, .style = NAM_BASS_STYLE_THUMB,
+    .pickup = NAM_PICKUP_MIDDLE_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 760, .humbucker = 0,
+    .body_type = NAM_BODY_ELECTRIC, .body_mix = 160,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 200,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 1, .gate_threshold = -530,
+    .comp_on = 1, .comp_threshold = -280, .comp_ratio = 30,
+    .wah_on = 0, .wah_sensitivity = 420, .wah_depth = 240,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 260,
+    .echo_feedback = 250, .echo_mix = 120,
+    .reverb_on = 0, .reverb_room = 350, .reverb_damp = 520, .reverb_mix = 60,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Rock Bass */
+  { .type = NAM_GUITAR_TYPE_BASS, .pick = 1, .damping = 720,
+    .brightness = 700, .level = 1100, .style = NAM_BASS_STYLE_FINGERS,
+    .pickup = NAM_PICKUP_BRIDGE_MIDDLE, .voice = NAM_PICKUP_VOICE_HOT,
+    .tone = 850, .humbucker = 1,
+    .body_type = NAM_BODY_ELECTRIC, .body_mix = 200,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 250,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 1, .gate_threshold = -500,
+    .comp_on = 1, .comp_threshold = -240, .comp_ratio = 30,
+    .wah_on = 0, .wah_sensitivity = 500, .wah_depth = 320,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 220,
+    .echo_feedback = 250, .echo_mix = 140,
+    .reverb_on = 0, .reverb_room = 380, .reverb_damp = 550, .reverb_mix = 80,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Funk Bass */
+  { .type = NAM_GUITAR_TYPE_BASS, .pick = 1, .damping = 760,
+    .brightness = 760, .level = 1050, .style = NAM_BASS_STYLE_THUMB,
+    .pickup = NAM_PICKUP_BRIDGE_MIDDLE, .voice = NAM_PICKUP_VOICE_P90,
+    .tone = 820, .humbucker = 0,
+    .body_type = NAM_BODY_ELECTRIC, .body_mix = 150,
+    .slap_on = 1, .slap_probability = 300, .slap_level = 620,
+    .slap_tone = NAM_SLAP_TONE_TIGHT,
+    .gate_on = 1, .gate_threshold = -500,
+    .comp_on = 1, .comp_threshold = -260, .comp_ratio = 35,
+    .wah_on = 1, .wah_sensitivity = 600, .wah_depth = 500,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 0, .echo_time = 110,
+    .echo_feedback = 150, .echo_mix = 200,
+    .reverb_on = 0, .reverb_room = 300, .reverb_damp = 550, .reverb_mix = 60,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1 },
+  /* Acoustic Guitar */
+  { .type = NAM_GUITAR_TYPE_GUITAR, .pick = 1, .damping = 650,
+    .brightness = 820, .level = 1050, .style = NAM_BASS_STYLE_THUMB,
+    .pickup = NAM_PICKUP_MIDDLE_NECK, .voice = NAM_PICKUP_VOICE_SINGLE,
+    .tone = 900, .humbucker = 0,
+    .body_type = NAM_BODY_ACOUSTIC, .body_mix = 420,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 150,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 0, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -340, .comp_ratio = 15,
+    .wah_on = 0, .wah_sensitivity = 450, .wah_depth = 350,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 350,
+    .echo_feedback = 250, .echo_mix = 180,
+    .reverb_on = 1, .reverb_room = 720, .reverb_damp = 620, .reverb_mix = 300,
+    .eq_bass = 20, .eq_mid = 10, .eq_treble = 10, .eq_on = 1 },
+  /* Electric Guitar */
+  { .type = NAM_GUITAR_TYPE_GUITAR, .pick = 0, .damping = 700,
+    .brightness = 780, .level = 1100, .style = NAM_BASS_STYLE_THUMB,
+    .pickup = NAM_PICKUP_BRIDGE_MIDDLE, .voice = NAM_PICKUP_VOICE_HOT,
+    .tone = 880, .humbucker = 0,
+    .body_type = NAM_BODY_ELECTRIC, .body_mix = 180,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 150,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 1, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -250, .comp_ratio = 25,
+    .wah_on = 0, .wah_sensitivity = 450, .wah_depth = 350,
+    .delay_on = 1, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 300,
+    .echo_feedback = 250, .echo_mix = 180,
+    .reverb_on = 1, .reverb_room = 450, .reverb_damp = 550, .reverb_mix = 120,
+    .eq_bass = 10, .eq_mid = 10, .eq_treble = 0, .eq_on = 1 },
+  /* Jazz Solo Octave: neck humbucker, short room and a clean upper octave for
+   * the Wes Montgomery-style doubled lead line. */
+  { .type = NAM_GUITAR_TYPE_GUITAR, .pick = 2, .damping = 620,
+    .brightness = 650, .level = 1050, .style = NAM_BASS_STYLE_THUMB,
+    .pickup = NAM_PICKUP_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 650, .humbucker = 0,
+    .body_type = NAM_BODY_SEMI_HOLLOW, .body_mix = 300,
+    .slap_on = 0, .slap_probability = 0, .slap_level = 150,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 0, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -300, .comp_ratio = 20,
+    .wah_on = 0, .wah_sensitivity = 450, .wah_depth = 350,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 300,
+    .echo_feedback = 250, .echo_mix = 120,
+    .reverb_on = 1, .reverb_room = 500, .reverb_damp = 600, .reverb_mix = 140,
+    .eq_bass = 20, .eq_mid = 10, .eq_treble = -10, .eq_on = 1,
+    .octave_on = 1, .octave_sub = 150, .octave_up = 700, .octave_mix = 600 },
+  /* Double Bass Octave: upright body and sub-octave weight for walking lines. */
+  { .type = NAM_GUITAR_TYPE_UPRIGHT, .pick = 2, .damping = 780,
+    .brightness = 520, .level = 1050, .style = NAM_BASS_STYLE_UPRIGHT,
+    .pickup = NAM_PICKUP_NECK, .voice = NAM_PICKUP_VOICE_HUMBUCKER,
+    .tone = 650, .humbucker = 0,
+    .body_type = NAM_BODY_ACOUSTIC, .body_mix = 330,
+    .slap_on = 1, .slap_probability = 100, .slap_level = 150,
+    .slap_tone = NAM_SLAP_TONE_WARM,
+    .gate_on = 0, .gate_threshold = -540,
+    .comp_on = 1, .comp_threshold = -320, .comp_ratio = 18,
+    .wah_on = 0, .wah_sensitivity = 350, .wah_depth = 180,
+    .delay_on = 0, .delay_preset = 1,
+    .echo_on = 0, .echo_mode = 1, .echo_time = 350,
+    .echo_feedback = 250, .echo_mix = 120,
+    .reverb_on = 1, .reverb_room = 620, .reverb_damp = 650, .reverb_mix = 180,
+    .eq_bass = NAM_BASS_EQ_BASS, .eq_mid = NAM_BASS_EQ_MID,
+    .eq_treble = NAM_BASS_EQ_TREBLE, .eq_on = 1,
+    .octave_on = 1, .octave_sub = 700, .octave_up = 0, .octave_mix = 650 }
 };
 
 static void apply_style_preset(int preset)
@@ -1092,6 +1451,23 @@ static void apply_style_preset(int preset)
   set_fx_param(P_REVERB_ROOM, s->reverb_room);
   set_fx_param(P_REVERB_DAMP, s->reverb_damp);
   set_fx_param(P_REVERB_MIX, s->reverb_mix);
+  /* Presets that do not use the octaver only switch it off; they leave the SUB /
+   * UP / MIX values alone so a later footswitch keeps the user's tuning. The two
+   * octave presets write all four controls. */
+  set_fx_param(P_OCTAVE_ON, s->octave_on);
+  if (s->octave_on) {
+    set_fx_param(P_OCTAVE_SUB, s->octave_sub);
+    set_fx_param(P_OCTAVE_UP, s->octave_up);
+    set_fx_param(P_OCTAVE_MIX, s->octave_mix);
+  }
+  /* Only instrument-first presets set a character EQ; legacy styles 0-8 and
+   * Custom leave it exactly as it was. */
+  if (preset >= NAM_STYLE_JAZZ_DOUBLE_BASS) {
+    set_eq_param(P_EQ_BASS, s->eq_bass);
+    set_eq_param(P_EQ_MID, s->eq_mid);
+    set_eq_param(P_EQ_TREBLE, s->eq_treble);
+    set_eq_param(P_EQ_ON, s->eq_on);
+  }
   nam_guitar_reset();
   nam_fx_reset_request();
 }
@@ -1108,12 +1484,20 @@ static void select_style_preset(int preset)
   ed_queue_status();
 }
 
+/* The start page mirrors Little Piano: DATA steps through the factory presets
+ * and wraps around, while ENTER opens the tone page. */
+static void step_style_preset(int d)
+{
+  int preset = aget(&g_style) + d;
+  preset %= NAM_STYLE_COUNT;
+  if (preset < 0) preset += NAM_STYLE_COUNT;
+  select_style_preset(preset);
+}
+
 static int fx_on_index(int k)
 {
-  int id;
-  if (k < 0 || k >= 7) return -1;
-  id = FX_ON_PARAM[k];
-  return id < P_FX_FIRST ? id - P_FX_FIRST : rig_index(id);
+  if (k < 0 || k >= FX_EFFECTS) return -1;
+  return fx_index(FX_ON_PARAM[k]);
 }
 
 static void toggle_fx(int k)
@@ -1127,10 +1511,10 @@ static void toggle_fx(int k)
 static void panic_fx(void)
 {
   int k;
-  for (k = 0; k < 7; k++) set_fx_param(FX_ON_PARAM[k], 0);
+  for (k = 0; k < FX_EFFECTS; k++) set_fx_param(FX_ON_PARAM[k], 0);
   nam_fx_reset_request();
   aset(&g_master, 1);
-  scpy(status, "PANIC: FX off, instrument > EQ > NAM/IR", sizeof status);
+  scpy(status, "PANIC: all FX off, instrument > EQ > NAM/IR", sizeof status);
   ed_queue_status();
 }
 
@@ -1159,7 +1543,8 @@ static void apply_param(int id, float value)
   } else if (id == P_PICKUP_VOICE) {
     set_pickup_voice((int)(value + 0.5f));
   } else if (guitar_index(id) >= 0) {
-    set_guitar_param(id, guitar_scaled(id, value));
+    if (id == P_STRING_TYPE) set_instrument_type(guitar_scaled(id, value));
+    else set_guitar_param(id, guitar_scaled(id, value));
   } else if (pickup_index(id) >= 0) {
     set_pickup_param(id, pickup_scaled(id, value));
   } else if (slap_index(id) >= 0) {
@@ -1371,13 +1756,26 @@ static void parse_loaded_file(void)
     }
     set_chain(cfg.chain);
     {
-      for (i = 0; i < 3; i++) set_eq_param(P_EQ_BASS + i, param_scaled(P_EQ_BASS + i, cfg.eq[i]));
-      set_eq_param(P_EQ_ON, cfg.eq_on ? 1 : 0);
-      nam_eq_reset();
-      /* A saved style is applied first, then explicit config values win. This
-       * matches the Custom Editor, which also writes the preset before the rig. */
+      /* A saved style is applied first, then explicit config values win. The
+       * instrument is resolved before EQ so a Bass / Upright choice supplies
+       * its character EQ when no tone object is saved. This matches the Editor. */
       select_style_preset(cfg.style);
       apply_guitar_cfg(&cfg);
+      for (i = 0; i < 3; i++) {
+        int bit = NAM_CFG_EQ_BASS << i;
+        if (cfg.has_eq & bit)
+          set_eq_param(P_EQ_BASS + i, param_scaled(P_EQ_BASS + i, cfg.eq[i]));
+        else if (cfg.style < NAM_STYLE_JAZZ_DOUBLE_BASS) {
+          int type = aget(&g_guitar[P_STRING_TYPE - P_GUITAR_FIRST]);
+          int v = NAM_IS_BASS_TYPE(type) ?
+                  (i == 0 ? NAM_BASS_EQ_BASS :
+                   i == 1 ? NAM_BASS_EQ_MID : NAM_BASS_EQ_TREBLE) : 0;
+          set_eq_param(P_EQ_BASS + i, v);
+        }
+      }
+      if (cfg.has_eq & NAM_CFG_EQ_ON) set_eq_param(P_EQ_ON, cfg.eq_on ? 1 : 0);
+      else if (cfg.style < NAM_STYLE_JAZZ_DOUBLE_BASS) set_eq_param(P_EQ_ON, 1);
+      nam_eq_reset();
       apply_pickup_cfg(&cfg);
       apply_slap_cfg(&cfg);
       nam_guitar_reset();
@@ -1542,7 +1940,7 @@ static int build_config_json(char *out, int max)
   pos = sbuf_cat(out, max, pos, " },\n  \"fx\": { ");
   for (i = 0; i < NAM_RIG_COUNT; i++) {
     int v = aget(&g_fx[i]), is_on = 0, p;
-    for (p = 0; p < 7; p++) if (fx_on_index(p) == i) is_on = 1;
+    for (p = 0; p < FX_EFFECTS; p++) if (fx_on_index(p) == i) is_on = 1;
     pos = sbuf_cat(out, max, pos, "\"");
     pos = sbuf_cat(out, max, pos, FX_KEYS[i]);
     pos = sbuf_cat(out, max, pos, "\": ");
@@ -1822,7 +2220,10 @@ static void set_ui_mode(int m)
   int i;
   ui_mode = m;
   if (m == UI_CHAIN) src_want = 1;
-  if (m == UI_TONE) {
+  if (m == UI_PRESETS) {
+    static const char *const L[6] = { "TONE", "PREV", "SOURCE", "NEXT", "FX", "MEDIA" };
+    for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, L[i]);
+  } else if (m == UI_TONE) {
     static const char *const L[6] = { "BASS", "MID", "TREBLE", "EQ ON", "SOURCE", "MEDIA" };
     for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, L[i]);
   } else if (m == UI_SOURCE) {
@@ -1844,21 +2245,35 @@ static void set_ui_mode(int m)
   } else {
     for (i = 0; i < 6; i++) vibe_label(VB_F1 + i, " ");
   }
-  vibe_label(VB_K1, m == UI_FX ? "BODY" : (m == UI_CHAIN ? "CLEAR" : "RESET"));
-  vibe_label(VB_K2, m == UI_FX ? "PRESET" : "MODE");
-  vibe_label(VB_K6, m == UI_FX ? "PANIC" : "ALL ON");
+  if (m == UI_PRESETS) {
+    vibe_label(VB_K1, "TONE");
+    vibe_label(VB_K2, "SOURCE");
+    vibe_label(VB_K3, "VALUE-");
+    vibe_label(VB_K4, "VALUE+");
+    vibe_label(VB_K5, "MEDIA");
+    vibe_label(VB_K6, "ALL ON");
+  } else {
+    vibe_label(VB_K1, m == UI_FX ? "BODY/LES" : (m == UI_CHAIN ? "CLEAR" : "RESET"));
+    vibe_label(VB_K2, m == UI_FX ? "PRESET" : "MODE");
+    vibe_label(VB_K3, "VALUE-");
+    vibe_label(VB_K4, "VALUE+");
+    vibe_label(VB_K5, "MEDIA");
+    vibe_label(VB_K6, m == UI_FX ? "PANIC" : "ALL ON");
+  }
 }
 
 static void cycle_page(void)
 {
-  int next = ui_mode == UI_TONE ? UI_SOURCE :
+  int next = ui_mode == UI_PRESETS ? UI_TONE :
+             ui_mode == UI_TONE ? UI_SOURCE :
              ui_mode == UI_SOURCE ? UI_CHAIN :
              ui_mode == UI_CHAIN ? UI_FX :
-             ui_mode == UI_FX ? UI_BROWSER : UI_TONE;
+             ui_mode == UI_FX ? UI_BROWSER : UI_PRESETS;
   set_ui_mode(next);
   if (next == UI_BROWSER) open_browser();
   else {
-    scpy(status, next == UI_TONE ? "tone page" :
+    scpy(status, next == UI_PRESETS ? "preset list" :
+                 next == UI_TONE ? "tone page" :
                  next == UI_SOURCE ? "string source" :
                  next == UI_CHAIN ? "chain view" : "FX pedalboard", sizeof status);
     if (next == UI_CHAIN) src_want = 1;
@@ -1875,7 +2290,8 @@ static void set_band(int b, float db)
 static void set_source_value(int k, float v)
 {
   if (k < 0 || k >= P_GUITAR_N) return;
-  set_guitar_param(P_GUITAR_FIRST + k, guitar_scaled(P_GUITAR_FIRST + k, v));
+  if (k == 0) set_instrument_type(guitar_scaled(P_STRING_TYPE, v));
+  else set_guitar_param(P_GUITAR_FIRST + k, guitar_scaled(P_GUITAR_FIRST + k, v));
 }
 
 static void cycle_source(int k)
@@ -1884,7 +2300,8 @@ static void cycle_source(int k)
   if (k < 0 || k >= P_GUITAR_N) return;
   v = aget(&g_guitar[k]) + 1;
   if (v > GUITAR_MAX[k]) v = 0;
-  set_guitar_param(P_GUITAR_FIRST + k, v);
+  if (k == 0) set_instrument_type(v);
+  else set_guitar_param(P_GUITAR_FIRST + k, v);
 }
 
 static void reset_source(void)
@@ -2249,6 +2666,15 @@ static void handle_button(const vibe_event *e)
   int id = e->id;
   if (id >= VB_F1 && id <= VB_F6) {
     int k = id - VB_F1;
+    if (ui_mode == UI_PRESETS) {
+      if (k == 0) set_ui_mode(UI_TONE);
+      else if (k == 1) step_style_preset(-1);
+      else if (k == 2) set_ui_mode(UI_SOURCE);
+      else if (k == 3) step_style_preset(1);
+      else if (k == 4) set_ui_mode(UI_FX);
+      else open_browser();
+      return;
+    }
     if (ui_mode == UI_TONE) {
       if (k < 3) { sel_band = k; scpy(status, "EQ band selected", sizeof status); }
       else if (k == 3) toggle_eq_on();
@@ -2282,13 +2708,41 @@ static void handle_button(const vibe_event *e)
     }
     return;
   }
+  if (ui_mode == UI_PRESETS) {
+    switch (id) {
+      case VB_K1: set_ui_mode(UI_TONE); break;
+      case VB_K2: set_ui_mode(UI_SOURCE); break;
+      case VB_K3: case VB_LEFT: step_style_preset(-1); break;
+      case VB_K4: case VB_RIGHT: step_style_preset(1); break;
+      case VB_K5: open_browser(); break;
+      case VB_K6: enable_all(); break;
+      case VB_RETURN: if (help) help = 0; break;
+      case VB_ENTER: case VB_DATA_PUSH: set_ui_mode(UI_TONE); break;
+      case VB_MENU: cycle_page(); break;
+      case VB_HOME: help = !help; break;
+      case VB_REC: panic_fx(); break;
+      case VB_STOP:
+        aset(&g_master, 0);
+        nam_fx_reset_request();
+        scpy(status, "chain stopped", sizeof status);
+        ed_queue_status();
+        break;
+      case VB_PLAY:
+        aset(&g_master, 1);
+        scpy(status, "chain playing", sizeof status);
+        ed_queue_status();
+        break;
+      default: break;
+    }
+    return;
+  }
   switch (id) {
     case VB_K1:
       if (ui_mode == UI_CHAIN) start_clear(sel_slot);
       else if (ui_mode == UI_FX) {
-        sel_fx = 6;
+        sel_fx = sel_fx == 6 ? 7 : 6;
         sel_fx_ctl = 0;
-        scpy(status, "BODY selected", sizeof status);
+        scpy(status, sel_fx == 7 ? "LESLIE selected" : "BODY selected", sizeof status);
       } else reset_page();
       break;
     case VB_K2:
@@ -2307,7 +2761,7 @@ static void handle_button(const vibe_event *e)
     case VB_RETURN:
       if (help) help = 0;
       else if (ui_mode == UI_BROWSER) up();
-      else set_ui_mode(UI_TONE);
+      else set_ui_mode(UI_PRESETS);
       break;
     case VB_HOME: help = !help; break;
     case VB_LEFT: move_selection(-1); break;
@@ -2381,6 +2835,19 @@ static void src_drain(void)
 void vibe_on_event(const vibe_event *e)
 {
   if (!e) return;
+  /* Expression pedal: CC4, CC11 and CC1 drive the PEDAL wah voicing. */
+  if (e->type == VIBE_EV_MIDI) {
+    if ((e->midi[0] & 0xF0) == 0xB0) {
+      int cc = e->midi[1] & 127, pos = (int)e->midi[2] & 127;
+      if (cc == 4 || cc == 11 || cc == 1) nam_fx_set_pedal(pos * 1000 / 127);
+    }
+    return;
+  }
+  if (e->type == VIBE_EV_PEDAL && e->id == VIBE_PEDAL_EXPR) {
+    int pos = (int)(e->value * 1000.0f + 0.5f);
+    nam_fx_set_pedal(pos);
+    return;
+  }
   if (e->type == VIBE_EV_NOTE || e->type == VIBE_EV_KEY || e->type == VIBE_EV_PAD) {
     float fv = e->value;
     int base = e->type == VIBE_EV_KEY ? 48 : (e->type == VIBE_EV_PAD ? 36 : 0);
@@ -2402,7 +2869,7 @@ void vibe_on_event(const vibe_event *e)
     queue_note(note, down ? 1 : 0, vel);
     return;
   }
-  vf_enable(ui_mode != UI_BROWSER && !help);
+  vf_enable(ui_mode != UI_BROWSER && ui_mode != UI_PRESETS && !help);
 
   if (e->type == VIBE_EV_EDITOR_DATA) {
     handle_editor_data(vibe_editor_data(), (int)e->value);
@@ -2504,6 +2971,9 @@ void vibe_on_event(const vibe_event *e)
     if (!d) return;
     if (ui_mode == UI_BROWSER) {
       move_sel(d);
+    } else if (ui_mode == UI_PRESETS) {
+      if (e->id == VE_A) cycle_page();
+      else if (e->id == VE_DATA) step_style_preset(d);
     } else if (e->id == VE_A) {
       cycle_page();
     } else if (ui_mode == UI_SOURCE) {
@@ -2559,6 +3029,14 @@ void vibe_on_event(const vibe_event *e)
 }
 
 /* ---- audio flow ------------------------------------------------------------- */
+
+static float fx_soft_knee(float x)
+{
+  if (x != x || x > 1.0e12f || x < -1.0e12f) return 0.0f;
+  if (x > 0.8f) return 0.8f + 0.2f * vd_tanh((x - 0.8f) * 5.0f);
+  if (x < -0.8f) return -0.8f + 0.2f * vd_tanh((x + 0.8f) * 5.0f);
+  return x;
+}
 
 void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
 {
@@ -2668,30 +3146,31 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
     }
   }
 
-  /* Delay -> Reverb, then the host-safe soft knee. */
+  /* Delay -> Echo -> Reverb, then the optional stereo Leslie cabinet. */
   nam_fx_process_post(out_l, n);
+  nam_fx_process_leslie(out_l, out_r, n);
 
-  /* A hot IR or stacked slots can exceed full scale. Keep the host signal
+  /* A hot IR or stacked slots can exceed full scale. Keep each host channel
    * inside -1..1 with a soft knee; below 0.8 the signal is untouched. */
   for (i = 0; i < n; i++) {
-    float x = out_l[i];
-    if (x != x || x > 1.0e12f || x < -1.0e12f) x = 0.0f;
-    if (x > 0.8f) x = 0.8f + 0.2f * vd_tanh((x - 0.8f) * 5.0f);
-    else if (x < -0.8f) x = -0.8f + 0.2f * vd_tanh((x + 0.8f) * 5.0f);
-    out_l[i] = out_r[i] = x;
+    out_l[i] = fx_soft_knee(out_l[i]);
+    out_r[i] = fx_soft_knee(out_r[i]);
   }
 }
 
 /* ---- drawing ---------------------------------------------------------------- */
 
+#define FX_BAR_STEP 57
+#define FX_BAR_W    52
+
 static void draw_softbar(const char *const *labels, int n)
 {
-  int i;
+  int i, step = n > 7 ? FX_BAR_STEP : 64, w = n > 7 ? FX_BAR_W : 70;
   vg_rect(0, 288, 480, 32, C_PANEL);
   for (i = 0; i < n; i++) {
-    int x = 8 + i * 64;
-    vg_round(x, 292, 70, 24, 4, C_PANEL2);
-    vg_text(labels[i], x + 35, 298, VG_BOLD, C_ACC, VG_CENTER);
+    int x = 8 + i * step;
+    vg_round(x, 292, w, 24, 4, C_PANEL2);
+    vg_text(labels[i], x + w / 2, 298, VG_BOLD, C_ACC, VG_CENTER);
   }
 }
 
@@ -2848,20 +3327,23 @@ static void draw_chain(void)
 
 static void draw_fx(void)
 {
-  static const char *const BAR[6] = { "GATE", "COMP", "WAH", "DELAY", "REV", "ECHO" };
+  static const char *const BAR[FX_PEDALS] = {
+    "GATE", "COMP", "WAH", "DELAY", "REV", "ECHO", "BODY", "LES"
+  };
   char t[24];
   int p, c, x, y, w, n, on, id, k;
   float v, norm;
 
   vf_begin();
-  vg_text("BODY > GATE > COMP > WAH > EQ > NAM/IR > DELAY > ECHO > REVERB", 16, 39,
+  vg_text("BODY > GATE > COMP > WAH > EQ > NAM/IR > DELAY > ECHO > REVERB > LESLIE", 16, 39,
           VG_SMALL, C_MUTED, VG_LEFT);
 
-  /* Four pedals on the top row, three below. Every pedal is a coloured panel
-   * with its own footswitch; DATA walks the four knobs of the selected one. */
+  /* Four pedals per row. Every pedal is a coloured panel with its own
+   * footswitch; DATA walks the four knobs of the selected one. */
   for (p = 0; p < FX_PEDALS; p++) {
-    if (p < 4) { x = 12 + p * 116; y = 50; w = 108; }
-    else { x = 12 + (p - 4) * 154; y = 132; w = 146; }
+    x = 12 + (p % 4) * 116;
+    y = p < 4 ? 50 : 132;
+    w = 108;
     n = fx_on_index(p);
     on = n >= 0 && aget(&g_fx[n]) ? 1 : 0;
     vg_round(x, y, w, 76, 6, p == sel_fx ? 0x24314A : C_PANEL);
@@ -2884,7 +3366,9 @@ static void draw_fx(void)
 
   vg_round(12, 214, 456, 68, 6, C_PANEL);
   vg_text(FX_PEDAL_NAME[sel_fx], 22, 220, VG_SMALL, FX_PEDAL_COLOR[sel_fx], VG_LEFT);
-  vg_text("CONTROLS", 458, 220, VG_SMALL, C_MUTED, VG_RIGHT);
+  vg_round(400, 214, 68, 18, 4, C_PANEL2);
+  vg_text("PANIC", 434, 217, VG_SMALL, C_RED, VG_CENTER);
+  vf_button(FX_FOCUS_PANIC, 400, 214, 68, 18);
   for (c = 0; c < FX_PEDAL_COUNT[sel_fx]; c++) {
     id = FX_PEDAL_PARAMS[sel_fx][c];
     if (id < 0) continue;
@@ -2921,6 +3405,28 @@ static void draw_fx(void)
       if (q < 0) q = 0;
       if (q > NAM_BODY_ACOUSTIC) q = NAM_BODY_ACOUSTIC;
       scpy(t, BODY_TYPES[q], sizeof t);
+    } else if (id == P_WAH_MODE) {
+      int q = (int)(v + 0.5f);
+      if (q < 0) q = 0;
+      if (q > 5) q = 5;
+      scpy(t, WAH_MODES[q], sizeof t);
+    } else if (id == P_WAH_VOICING) {
+      int q = (int)(v + 0.5f);
+      if (q < 0) q = 0;
+      if (q > 2) q = 2;
+      scpy(t, WAH_VOICINGS[q], sizeof t);
+    } else if (id == P_WAH_SHAPE) {
+      int q = (int)(v + 0.5f);
+      if (q < 0) q = 0;
+      if (q > 3) q = 3;
+      scpy(t, WAH_SHAPES[q], sizeof t);
+    } else if (id == P_LESLIE_SPEED) {
+      int q = (int)(v + 0.5f);
+      if (q < 0) q = 0;
+      if (q > 3) q = 3;
+      scpy(t, LESLIE_SPEEDS[q], sizeof t);
+    } else if (id == P_LOW_CPU) {
+      scpy(t, v >= 0.5f ? "ON" : "OFF", sizeof t);
     } else if (FX_SCALE[k] == 1000) {
       vg_ftoa(v, 2, t);
       if (PARAMS[id].unit[0]) scat(t, PARAMS[id].unit, sizeof t);
@@ -2933,16 +3439,42 @@ static void draw_fx(void)
              &ui_fx_f[k], PARAMS[id].min, PARAMS[id].max, FX_STEP[k]);
   }
 
-  draw_softbar(BAR, 6);
-  for (p = 0; p < 6; p++) {
-    x = 8 + p * 64;
-    vg_frame(x, 292, 70, 24, 1, p == sel_fx ? FX_PEDAL_COLOR[p] : C_PANEL2);
-    vf_button(FX_FOCUS_PEDAL + p, x, 292, 70, 24);
+  draw_softbar(BAR, FX_PEDALS);
+  for (p = 0; p < FX_PEDALS; p++) {
+    x = 8 + p * FX_BAR_STEP;
+    vg_frame(x, 292, FX_BAR_W, 24, 1, p == sel_fx ? FX_PEDAL_COLOR[p] : C_PANEL2);
+    vf_button(FX_FOCUS_PEDAL + p, x, 292, FX_BAR_W, 24);
   }
-  vg_frame(402, 292, 70, 24, 1, sel_fx == 6 ? FX_PEDAL_COLOR[6] : C_PANEL2);
-  vg_text("BODY", 437, 298, VG_SMALL, sel_fx == 6 ? C_BODY : C_MUTED, VG_CENTER);
-  vf_button(FX_FOCUS_PEDAL + 6, 402, 292, 70, 24);
   vf_end(C_ACC);
+}
+
+static void draw_presets(int slot)
+{
+  static const char *const BAR[6] = { "TONE", "PREV", "SOURCE", "NEXT", "FX", "MEDIA" };
+  char t[24], n[8];
+  int i, col, row, x, y, on;
+
+  vg_text(STYLE_NAMES[slot], 16, 50, VG_BIG, C_ACC, VG_LEFT);
+  scpy(t, "PRESET ", sizeof t);
+  scat(t, vg_itoa(slot + 1, n), sizeof t);
+  scat(t, " / ", sizeof t);
+  scat(t, vg_itoa(NAM_STYLE_COUNT, n), sizeof t);
+  vg_text(t, 464, 52, VG_SMALL, C_MUTED, VG_RIGHT);
+  vg_text("DATA: PRESET   ENTER: TONE   RETURN: PRESETS", 16, 74,
+          VG_SMALL, C_MUTED, VG_LEFT);
+
+  for (i = 0; i < NAM_STYLE_COUNT; i++) {
+    col = i / 10;
+    row = i % 10;
+    x = col ? 248 : 16;
+    y = 90 + row * 17;
+    on = i == slot;
+    vg_round(x, y, 216, 15, 3, on ? C_ACC : C_PANEL);
+    vg_itoa(i + 1, n);
+    vg_text(n, x + 6, y + 1, VG_SMALL, on ? C_BG : C_MUTED, VG_LEFT);
+    vg_text(STYLE_NAMES[i], x + 32, y + 1, VG_SMALL, on ? C_BG : C_FG, VG_LEFT);
+  }
+  draw_softbar(BAR, 6);
 }
 
 static void draw_browser(void)
@@ -2971,8 +3503,9 @@ void vibe_on_draw(uint16_t *fb)
   work();
   ed_flush();
   vg_begin(fb);
-  vf_enable(ui_mode != UI_BROWSER && !help);
+  vf_enable(ui_mode != UI_BROWSER && ui_mode != UI_PRESETS && !help);
   vibe_link_page(help ? "CONTROLS" : ui_mode == UI_BROWSER ? "MEDIA" :
+                 ui_mode == UI_PRESETS ? "PRESETS" :
                  ui_mode == UI_TONE ? "TONE" :
                  ui_mode == UI_SOURCE ? "STRINGS" :
                  ui_mode == UI_FX ? "FX PEDALS" : "NAM MACHINE");
@@ -2997,7 +3530,17 @@ void vibe_on_draw(uint16_t *fb)
   for (int k = 0; k < P_PICKUP_N; k++)
     ui_pickup_f[k] = (float)aget(&g_pickup[k]) / (k == 0 ? 1.0f : 1000.0f);
 
-  if (ui_mode == UI_TONE) {
+  if (ui_mode == UI_PRESETS) {
+    int slot = aget(&g_style);
+    if (slot < 0) slot = 0;
+    if (slot >= NAM_STYLE_COUNT) slot = NAM_STYLE_COUNT - 1;
+    vg_text("STYLE PRESETS", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
+    vg_text("DATA = BROWSE  ENTER = TONE", 464, 39, VG_SMALL, C_MUTED, VG_RIGHT);
+    draw_presets(slot);
+    vg_text(status, 16, 270, VG_SMALL, C_MUTED, VG_LEFT);
+    vibe_link_encoder(VE_DATA, "PRESET", vg_itoa(slot + 1, t));
+    vibe_link_encoder(VE_A, "PAGE", "PRESETS");
+  } else if (ui_mode == UI_TONE) {
     int eq_on = aget(&g_eq[P_EQ_ON - P_EQ_FIRST]);
     vg_text("TONE / EQ", 16, 39, VG_SMALL, C_MUTED, VG_LEFT);
     vg_text(eq_on ? "EQ ON" : "EQ OFF", 464, 39, VG_SMALL,
@@ -3051,6 +3594,28 @@ void vibe_on_draw(uint16_t *fb)
           if (q < 0) q = 0;
           if (q > NAM_BODY_ACOUSTIC) q = NAM_BODY_ACOUSTIC;
           scpy(t, BODY_TYPES[q], sizeof t);
+        } else if (pid == P_WAH_MODE) {
+          int q = (int)(ui_fx_f[k] + 0.5f);
+          if (q < 0) q = 0;
+          if (q > 5) q = 5;
+          scpy(t, WAH_MODES[q], sizeof t);
+        } else if (pid == P_WAH_VOICING) {
+          int q = (int)(ui_fx_f[k] + 0.5f);
+          if (q < 0) q = 0;
+          if (q > 2) q = 2;
+          scpy(t, WAH_VOICINGS[q], sizeof t);
+        } else if (pid == P_WAH_SHAPE) {
+          int q = (int)(ui_fx_f[k] + 0.5f);
+          if (q < 0) q = 0;
+          if (q > 3) q = 3;
+          scpy(t, WAH_SHAPES[q], sizeof t);
+        } else if (pid == P_LESLIE_SPEED) {
+          int q = (int)(ui_fx_f[k] + 0.5f);
+          if (q < 0) q = 0;
+          if (q > 3) q = 3;
+          scpy(t, LESLIE_SPEEDS[q], sizeof t);
+        } else if (pid == P_LOW_CPU) {
+          scpy(t, ui_fx_f[k] >= 0.5f ? "ON" : "OFF", sizeof t);
         } else {
           vg_ftoa(ui_fx_f[k], 2, t);
         }
@@ -3175,7 +3740,7 @@ void vibe_on_init(float sample_rate)
       autoload_pending = 0;
     }
   }
-  scpy(status, "ready - pluck keys/pads, MENU cycles TONE / SOURCE / SLOTS / FX / MEDIA", sizeof status);
+  scpy(status, "ready - DATA picks a preset, MENU cycles PRESETS / TONE / SOURCE / SLOTS / FX / MEDIA", sizeof status);
 
   vibe_notes(VIBE_NOTES | VIBE_NOTES_PADS);
   vibe_params(PARAMS, sizeof PARAMS / sizeof PARAMS[0]);
@@ -3193,6 +3758,13 @@ void vibe_on_init(float sample_rate)
     PARAM_GROUPS[P_ECHO_FEEDBACK] = PARAM_GROUPS[P_ECHO_MIX] = "ECHO · FX";
   PARAM_GROUPS[P_BODY_ON] = PARAM_GROUPS[P_BODY_TYPE] =
     PARAM_GROUPS[P_BODY_MIX] = "BODY · FX";
+  for (int i = P_WAH_MODE; i <= P_WAH_MIX; i++) PARAM_GROUPS[i] = "WAH · WAH";
+  for (int i = P_LESLIE_ON; i <= P_LESLIE_DRIVE; i++) PARAM_GROUPS[i] = "LESLIE · LESLIE";
+  PARAM_GROUPS[P_LOW_CPU] = "FX · FX";
+  for (int i = P_TREMOLO_ON; i <= P_TREMOLO_SHAPE; i++) PARAM_GROUPS[i] = "TREMOLO · FX";
+  for (int i = P_CHORUS_ON; i <= P_CHORUS_DEPTH; i++) PARAM_GROUPS[i] = "CHORUS · FX";
+  for (int i = P_FLANGER_ON; i <= P_FLANGER_DEPTH; i++) PARAM_GROUPS[i] = "FLANGER · FX";
+  for (int i = P_OCTAVE_ON; i <= P_OCTAVE_MIX; i++) PARAM_GROUPS[i] = "OCTAVER · FX";
   PARAM_GROUPS[P_PICKUP_MODE] = PARAM_GROUPS[P_PICKUP_TONE] =
     PARAM_GROUPS[P_PICKUP_HUMBUCKER] = "PICKUP · PICKUP";
   PARAM_GROUPS[P_PICKUP_VOICE] = "PICKUP · PICKUP";
@@ -3208,6 +3780,7 @@ void vibe_on_init(float sample_rate)
   vibe_editor_tab_color("REVERB", C_REVERB);
   vibe_editor_tab_color("ECHO", C_ECHO);
   vibe_editor_tab_color("BODY", C_BODY);
+  vibe_editor_tab_color("LESLIE", C_LESLIE);
   vibe_editor_tab_color("PICKUP", C_PICKUP);
   vibe_editor_tab_color("STYLE", C_STYLE);
   vibe_editor_tab_color("SLAP", C_SLAP);
@@ -3217,12 +3790,42 @@ void vibe_on_init(float sample_rate)
   vibe_editor_control(P_DAMPING, VIBE_CTL_SLIDER);
   vibe_editor_control(P_BRIGHTNESS, VIBE_CTL_SLIDER);
   vibe_editor_control(P_BASS_STYLE, VIBE_CTL_MENU);
-  for (int k = 0; k < FX_PEDALS; k++) vibe_editor_control(FX_ON_PARAM[k], VIBE_CTL_TOGGLE);
+  for (int k = 0; k < FX_EFFECTS; k++) vibe_editor_control(FX_ON_PARAM[k], VIBE_CTL_TOGGLE);
   vibe_editor_control(P_GATE_THRESHOLD, VIBE_CTL_SLIDER);
   vibe_editor_control(P_COMP_THRESHOLD, VIBE_CTL_SLIDER);
   vibe_editor_control(P_COMP_RATIO, VIBE_CTL_SLIDER);
   vibe_editor_control(P_WAH_SENSITIVITY, VIBE_CTL_SLIDER);
   vibe_editor_control(P_WAH_DEPTH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_MODE, VIBE_CTL_MENU);
+  vibe_editor_control(P_WAH_VOICING, VIBE_CTL_MENU);
+  vibe_editor_control(P_WAH_SHAPE, VIBE_CTL_MENU);
+  vibe_editor_control(P_WAH_SPEED, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_RES, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_LOW, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_HIGH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_ATTACK, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_RELEASE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_HOLD, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_DRIVE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_WAH_MIX, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_LESLIE_SPEED, VIBE_CTL_MENU);
+  vibe_editor_control(P_LESLIE_RAMP, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_LESLIE_BALANCE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_LESLIE_DEPTH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_LESLIE_DRIVE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_LOW_CPU, VIBE_CTL_TOGGLE);
+  vibe_editor_control(P_TREMOLO_DEPTH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_TREMOLO_RATE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_TREMOLO_SHAPE, VIBE_CTL_MENU);
+  vibe_editor_control(P_CHORUS_MIX, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_CHORUS_RATE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_CHORUS_DEPTH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_FLANGER_MIX, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_FLANGER_RATE, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_FLANGER_DEPTH, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_OCTAVE_SUB, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_OCTAVE_UP, VIBE_CTL_SLIDER);
+  vibe_editor_control(P_OCTAVE_MIX, VIBE_CTL_SLIDER);
   vibe_editor_control(P_DELAY_MIX, VIBE_CTL_SLIDER);
   vibe_editor_control(P_DELAY_FEEDBACK, VIBE_CTL_SLIDER);
   vibe_editor_control(P_DELAY_TIME, VIBE_CTL_SLIDER);
@@ -3250,13 +3853,7 @@ void vibe_on_init(float sample_rate)
   vibe_editor_button("FX", "PANIC", ED_PANIC);
   vibe_editor_button("FX", "DELAY PRESET", ED_DELAY_PRESET);
   vibe_editor_button("STYLE", "NEXT STYLE", ED_STYLE_PRESET);
-  set_ui_mode(UI_TONE);
-  vibe_label(VB_K1, "RESET");
-  vibe_label(VB_K2, "MODE");
-  vibe_label(VB_K3, "VALUE-");
-  vibe_label(VB_K4, "VALUE+");
-  vibe_label(VB_K5, "MEDIA");
-  vibe_label(VB_K6, "ALL ON");
+  set_ui_mode(UI_PRESETS);
   vf_mode(VF_ON_HOLD);
   vf_clicks(1);
   vibe_request(VIBE_REQ_AUDIO_INPUT);

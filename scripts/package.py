@@ -62,7 +62,8 @@ def main():
             continue
         if path == ROOT / "LICENSE":
             continue
-        add(path, "licenses/" + path.relative_to(ROOT).as_posix())
+        rel = path.relative_to(ROOT).as_posix()
+        add(path, rel if rel.startswith("licenses/") else "licenses/" + rel)
 
     for name in ("LICENSE", "NOTICE", "LICENSE-FONTS"):
         add(ROOT / "sdk" / name, "licenses/sdk/" + name)

@@ -45,6 +45,9 @@
   .band b { font-variant-numeric: tabular-nums; color: var(--vibe-fg, #e6eaf2); min-height: 18px; }
   .fxnote { margin: 10px 0 0; color: var(--vibe-muted, #9ca3af); }
   .panel small { color: var(--vibe-muted, #9ca3af); }
+  .presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+  .presets button { padding: 10px 8px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+  .presets button.active { background: var(--vibe-accent, #ff6a1a); color: #0b1220; }
   .pedals { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; }
   .pedal { --pedal: var(--vibe-accent, #ff6a1a); border: 1px solid var(--pedal);
            border-top: 5px solid var(--pedal); border-radius: 10px; padding: 11px;
@@ -60,16 +63,77 @@
                  color: var(--vibe-muted, #9ca3af); }
   #panic { border-color: #ff6b6b; color: #ffb4b4; }
   #delay-preset { border-color: #5ab6ff; color: #9ed4ff; }
-  #next-style { border-color: #f472b6; color: #fbcfe8; }
 </style>
 </head>
 <body>
-<img class="banner" src="banner.svg" alt="NAM MACHINE amplifier">
+<svg class="banner" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 160" role="img" aria-label="NAM MACHINE amplifier banner">
+  <defs>
+    <linearGradient id="banner-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0f17"/>
+      <stop offset="0.55" stop-color="#151c2a"/>
+      <stop offset="1" stop-color="#0b0f17"/>
+    </linearGradient>
+    <linearGradient id="banner-cab" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a2a20"/>
+      <stop offset="1" stop-color="#1c1715"/>
+    </linearGradient>
+    <radialGradient id="banner-glow" cx="0.25" cy="0.5" r="0.55">
+      <stop offset="0" stop-color="#f0a64a" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#f0a64a" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="banner-cloth" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+      <rect width="10" height="10" fill="#20231f"/>
+      <path d="M0 0V10M5 0V10" stroke="#4b4a42" stroke-width="1" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="960" height="160" rx="12" fill="url(#banner-bg)"/>
+  <rect width="960" height="160" rx="12" fill="url(#banner-glow)"/>
+  <rect x="1" y="1" width="958" height="158" rx="11" fill="none" stroke="#374151"/>
+
+  <g transform="translate(24 18)">
+    <rect x="62" y="0" width="106" height="20" rx="9" fill="none" stroke="#6b523d" stroke-width="9"/>
+    <rect x="48" y="14" width="136" height="128" rx="12" fill="#05070b" opacity="0.7"/>
+    <rect x="44" y="10" width="136" height="128" rx="12" fill="url(#banner-cab)" stroke="#a76b3b" stroke-width="2"/>
+    <rect x="53" y="19" width="118" height="25" rx="5" fill="#262522" stroke="#8a6848"/>
+    <circle cx="72" cy="32" r="7" fill="#1b1b1d" stroke="#b8b8b8" stroke-width="1.5"/>
+    <circle cx="95" cy="32" r="7" fill="#1b1b1d" stroke="#b8b8b8" stroke-width="1.5"/>
+    <circle cx="118" cy="32" r="7" fill="#1b1b1d" stroke="#b8b8b8" stroke-width="1.5"/>
+    <circle cx="141" cy="32" r="7" fill="#1b1b1d" stroke="#b8b8b8" stroke-width="1.5"/>
+    <circle cx="161" cy="32" r="4" fill="#f0a64a" stroke="#ffd89a" stroke-width="1"/>
+    <rect x="53" y="50" width="118" height="78" rx="6" fill="#151715" stroke="#7d5637"/>
+    <circle cx="106" cy="89" r="35" fill="#0d0e0f" stroke="#5a483a" stroke-width="2"/>
+    <circle cx="106" cy="89" r="23" fill="none" stroke="#39342f" stroke-width="2"/>
+    <circle cx="106" cy="89" r="10" fill="#9e5f30"/>
+    <rect x="53" y="50" width="118" height="78" rx="6" fill="url(#banner-cloth)" opacity="0.42"/>
+    <rect x="53" y="50" width="118" height="78" rx="6" fill="none" stroke="#7d5637"/>
+    <rect x="58" y="134" width="24" height="7" rx="3" fill="#0a0a0b"/>
+    <rect x="142" y="134" width="24" height="7" rx="3" fill="#0a0a0b"/>
+  </g>
+
+  <g transform="translate(240 0)">
+    <text x="0" y="66" fill="#f0a64a" font-family="Arial, Helvetica, sans-serif" font-size="38" font-weight="800" letter-spacing="6">NAM MACHINE</text>
+    <text x="2" y="100" fill="#e9eef7" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="600" letter-spacing="3">FOUR-SLOT AMP ENGINE</text>
+    <g transform="translate(2 122)">
+      <circle cx="5" cy="5" r="5" fill="#f0a64a"/>
+      <circle cx="25" cy="5" r="5" fill="#f0a64a"/>
+      <circle cx="45" cy="5" r="5" fill="#f0a64a"/>
+      <circle cx="65" cy="5" r="5" fill="#f0a64a"/>
+      <rect x="86" y="3" width="260" height="4" rx="2" fill="#374151"/>
+    </g>
+  </g>
+</svg>
 <h1>NAM MACHINE</h1>
-<p class="lead">Built-in instrument with a resonant pickup voice and body → Gate / Comp / Auto-Wah → pre-chain EQ → four serial NAM / IR slots → Delay / Echo / Reverb. Files stay on host media or arrive by upload and drag &amp; drop.
+<p class="lead">Built-in instrument with a resonant pickup voice and body → Gate / Comp / full Auto-Wah → pre-chain EQ → four serial NAM / IR slots → Octaver / Chorus / Flanger / Tremolo → Delay / Echo / Reverb → optional stereo Leslie. Files stay on host media or arrive by upload and drag &amp; drop.
   <b>Input Source</b> starts on <b>AUTO</b>: keys/pads pluck the built-in strings, while host audio is processed
   automatically when it arrives (in a DAW that is the instrument's sidechain input). <b>EXTERNAL</b> and
   <b>KEYS</b> are available as explicit overrides.</p>
+
+<h2>Instrument / Style Preset</h2>
+<div class="panel">
+  <div class="presets" id="style-presets"></div>
+  <small>Click a preset to load its Instrument, Bass Style, pickup/body, Gate, Compressor, Auto-Wah, Delay, Echo, Reverb and character EQ. Presets 9-18 are instrument-first: basses get more bass and less treble, with Delay and Echo off; bass presets arm the occasional slap, and Funk Bass pops now and then. Jazz Solo Octave adds a clean upper octave; Double Bass Octave adds a sub octave. Legacy styles 0-8 never touch EQ. Full Wah engine controls, Leslie, Low CPU and the four NAM / IR slots are never replaced. <b>Custom</b> leaves everything alone.</small>
+</div>
 
 <h2>Instrument</h2>
 <div class="panel">
@@ -78,7 +142,7 @@
     <select id="instrument" aria-label="Instrument"></select>
     <span id="instrument-val"></span>
   </div>
-  <small>Guitar / Bass / 12 String / Mandolin / Upright Bass feed the built-in strings into the NAM / IR chain. Both basses sound an octave below the played keys.</small>
+  <small>Guitar / Bass / 12 String / Mandolin / Upright Bass feed the built-in strings into the NAM / IR chain. Both basses sound an octave below the played keys. For a complete starting point, choose a preset above.</small>
 </div>
 
 <section id="bass-style-section" hidden>
@@ -116,7 +180,7 @@
     <select id="slap-tone" aria-label="Slap Tone"></select>
     <span id="slap-tone-val"></span>
   </div>
-  <small>Upright Bass only: notes above velocity 100/127 can add a short filtered-noise body knock through 90, 180 and 350 Hz shell modes. Country/Rockabilly defaults are frequent and woody; Jazz is rare and warm.</small>
+  <small>Upright Bass: hard notes above velocity 100/127 add a short filtered-noise body knock through 90, 180 and 350 Hz shell modes. Bass: the same controls add a brighter roundwound pop. Country / Rockabilly defaults are frequent and woody; Jazz is rare and warm; Funk Bass is occasional and tight.</small>
 </div>
 </section>
 
@@ -145,19 +209,6 @@
   <small>Bridge / middle / neck taps are read directly from the Karplus string before the NAM / IR slots. The voice adds a resonant peak and cable roll-off (single coil, P90, humbucker or hot humbucker); tone sweeps 500 Hz–12 kHz.</small>
 </div>
 
-<h2>Style Preset</h2>
-<div class="panel">
-  <div class="ctl">
-    <span>Style</span>
-    <select id="style-preset" aria-label="Style Preset"></select>
-    <span id="style-preset-val"></span>
-  </div>
-  <div class="row" style="margin-top:8px">
-    <button id="next-style">NEXT STYLE</button>
-  </div>
-  <small>Presets set the instrument, pickup voice and body plus Gate, Compressor, Auto-Wah, Delay, Echo and Reverb. <b>Custom</b> leaves the rig as it is; EQ and the four NAM / IR slots are never replaced.</small>
-</div>
-
 <h2>Tone</h2>
 <div class="panel tone" id="tone"></div>
 <p class="fxnote">EQ is pre-chain (before the four NAM / IR slots) and can be bypassed with <b>EQ On</b> in the Live controls below.</p>
@@ -166,9 +217,9 @@
 <div class="pedals" id="pedals"></div>
 <div class="row" style="margin-top:10px">
   <button id="delay-preset">NEXT DELAY PRESET</button>
-  <button id="panic">PANIC — ALL SEVEN FX OFF</button>
+  <button id="panic">PANIC — ALL FX OFF</button>
 </div>
-<p class="fxnote">Body → Gate → Compressor → Auto-Wah → EQ → NAM/IR → Delay → Echo → Reverb. Each coloured pedal has its own footswitch. <b>PANIC</b> switches Gate, Comp, Wah, Delay, Reverb, Echo and Body off and leaves Instrument → EQ → NAM/IR.</p>
+<p class="fxnote">Body → Gate → Compressor → full Auto-Wah → EQ → NAM/IR → Octaver → Chorus → Flanger → Tremolo → Delay → Echo → Reverb → stereo Leslie. Each coloured pedal has its own footswitch. <b>PANIC</b> switches Gate, Comp, Wah, Delay, Reverb, Echo, Body, Leslie, Tremolo, Chorus, Flanger and Octaver off and leaves Instrument → EQ → NAM/IR. <b>Low CPU</b> uses the lean wah path and bypasses the Leslie completely.</p>
 
 <h2>Live controls</h2>
 <div class="grid" id="params"></div>
@@ -220,15 +271,32 @@
   const ECHO_MODE_NAMES = ['Analogue', 'Tape'];
   const BODY_TYPE_NAMES = ['Electric', 'Semi-Hollow', 'Acoustic'];
   const SLAP_TONE_NAMES = ['Warm', 'Woody', 'Tight'];
-  const STYLE_NAMES = ['Custom', 'Clean', 'Blues', 'Rock', 'Jazz', 'Funk', 'Country', 'Metal', 'Acoustic'];
+  const STYLE_NAMES = ['Custom', 'Clean', 'Blues', 'Rock', 'Jazz', 'Funk', 'Country', 'Metal', 'Acoustic',
+    'Jazz Double Bass', 'Rockabilly Double Bass', 'Memphis Electric Bass',
+    'Motown Electric Bass', 'Rock Bass', 'Funk Bass', 'Acoustic Guitar', 'Electric Guitar',
+    'Jazz Solo Octave', 'Double Bass Octave'];
+  const STYLE_TYPES = [0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1, 1, 1, 1, 0, 0, 0, 4];
   const DELAY_PRESET_NAMES = ['Slapback', 'Analog', 'Tape'];
   const ON_OFF_NAMES = ['OFF', 'ON'];
+  const WAH_MODE_NAMES = ['Off', 'Sweep', 'Envelope', 'Touch', 'Talk', 'Pedal'];
+  const WAH_VOICING_NAMES = ['Crybaby', 'Vox', 'Bass'];
+  const WAH_SHAPE_NAMES = ['Sine', 'Triangle', 'Saw', 'Square'];
+  const TREMOLO_SHAPE_NAMES = ['Sine', 'Triangle', 'Square'];
+  const LESLIE_SPEED_NAMES = ['Stop', 'Slow', 'Medium', 'Fast'];
   const FX_IDS = [
     'gate_on', 'gate_threshold', 'comp_on', 'comp_threshold', 'comp_ratio',
     'wah_on', 'wah_sensitivity', 'wah_depth', 'delay_on', 'delay_mix',
     'delay_feedback', 'delay_time', 'delay_preset', 'reverb_on', 'reverb_room',
     'reverb_damp', 'reverb_mix', 'echo_on', 'echo_mode', 'echo_time',
-    'echo_feedback', 'echo_mix', 'body_on', 'body_type', 'body_mix'
+    'echo_feedback', 'echo_mix', 'body_on', 'body_type', 'body_mix',
+    'wah_mode', 'wah_voicing', 'wah_shape', 'wah_speed', 'wah_res',
+    'wah_low', 'wah_high', 'wah_attack', 'wah_release', 'wah_hold',
+    'wah_drive', 'wah_mix', 'leslie_on', 'leslie_speed', 'leslie_ramp',
+    'leslie_balance', 'leslie_depth', 'leslie_drive', 'low_cpu',
+    'tremolo_on', 'tremolo_depth', 'tremolo_rate', 'tremolo_shape',
+    'chorus_on', 'chorus_mix', 'chorus_rate', 'chorus_depth',
+    'flanger_on', 'flanger_mix', 'flanger_rate', 'flanger_depth',
+    'octave_on', 'octave_sub', 'octave_up', 'octave_mix'
   ];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let lastStatus = '';
@@ -284,11 +352,20 @@
   voiceSel.onchange = () => vibe.set(voiceParam.i, menuValue(voiceParam, +voiceSel.value, voiceNames.length));
 
   const presetParam = param('delay_preset', 32, 'Delay Preset', 0, 2);
-  const styleParam = param('style_preset', 48, 'Style Preset', 0, 8);
-  const styleNames = namesFor(styleParam, STYLE_NAMES);
-  const styleSel = $('style-preset'), styleVal = $('style-preset-val');
-  styleNames.forEach((name, k) => styleSel.add(new Option(name, String(k))));
-  styleSel.onchange = () => vibe.set(styleParam.i, menuValue(styleParam, +styleSel.value, styleNames.length));
+  const styleParam = param('style_preset', 48, 'Style Preset', 0, STYLE_NAMES.length - 1);
+  /* A stale host may still report the old nine choices; keep every preset
+   * reachable by falling back to the firmware's full list. */
+  const styleNames = (styleParam.choices && styleParam.choices.length >= STYLE_NAMES.length)
+    ? styleParam.choices.slice(0, STYLE_NAMES.length) : STYLE_NAMES.slice();
+  const styleButtons = [];
+  styleNames.forEach((name, k) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = String(k).padStart(2, '0') + ' · ' + name;
+    button.onclick = () => vibe.set(styleParam.i, menuValue(styleParam, k, styleNames.length));
+    $('style-presets').append(button);
+    styleButtons.push(button);
+  });
 
   const toneParam = param('pickup_tone', 38, 'Pickup Tone', 0, 1);
   const toneSlider = $('pickup-tone'), toneVal = $('pickup-tone-val');
@@ -328,6 +405,7 @@
     if (p.id === 'delay_time' || p.id === 'echo_time') return v.toFixed(0) + (p.unit ? ' ' + p.unit : '');
     if (p.id === 'comp_ratio') return v.toFixed(1) + (p.unit ? ' ' + p.unit : '');
     if ((p.unit || '') === 'dB') return (v > 0 ? '+' : '') + v.toFixed(0) + ' dB';
+    if ((p.unit || '') === 'Hz') return (Math.abs(v) < 10 ? v.toFixed(2) : v.toFixed(0)) + ' Hz';
     return v.toFixed(2) + (p.unit ? ' ' + p.unit : '');
   };
   const valueIndex = (p, v, count) => Math.max(0, Math.min(count - 1,
@@ -352,7 +430,22 @@
     { title: 'COMP', color: '#64d68a', on: ['comp_on', 22],
       controls: [['comp_threshold', 23, 'Thresh', -36, 0], ['comp_ratio', 24, 'Ratio', 1, 10]] },
     { title: 'AUTO-WAH', color: '#f4c95d', on: ['wah_on', 25],
-      controls: [['wah_sensitivity', 26, 'Sense', 0, 1], ['wah_depth', 27, 'Depth', 0, 1]] },
+      controls: [
+        ['wah_mode', 54, 'Mode', 0, 5],
+        ['wah_sensitivity', 26, 'Sense', 0, 1],
+        ['wah_depth', 27, 'Depth', 0, 1],
+        ['wah_voicing', 55, 'Voicing', 0, 2],
+        ['wah_shape', 56, 'Shape', 0, 3],
+        ['wah_speed', 57, 'Speed', 0.1, 10],
+        ['wah_res', 58, 'Res', 0.7, 12],
+        ['wah_low', 59, 'Low', 100, 7000],
+        ['wah_high', 60, 'High', 800, 12000],
+        ['wah_attack', 61, 'Attack', 1, 200],
+        ['wah_release', 62, 'Release', 20, 1000],
+        ['wah_hold', 63, 'Hold', 0, 500],
+        ['wah_drive', 64, 'Drive', 0, 1],
+        ['wah_mix', 65, 'Mix', 0, 1]
+      ] },
     { title: 'DELAY', color: '#5ab6ff', on: ['delay_on', 28],
       controls: [['delay_time', 31, 'Time', 20, 600], ['delay_feedback', 30, 'Fdbk', 0, 0.9],
                  ['delay_mix', 29, 'Mix', 0, 1], ['delay_preset', 32, 'Preset', 0, 2]] },
@@ -363,12 +456,51 @@
       controls: [['echo_mode', 41, 'Mode', 0, 1], ['echo_time', 42, 'Time', 20, 600],
                  ['echo_feedback', 43, 'Fdbk', 0, 0.9], ['echo_mix', 44, 'Mix', 0, 1]] },
     { title: 'BODY', color: '#34d399', on: ['body_on', 45],
-      controls: [['body_type', 46, 'Type', 0, 2], ['body_mix', 47, 'Mix', 0, 1]] }
+      controls: [['body_type', 46, 'Type', 0, 2], ['body_mix', 47, 'Mix', 0, 1]] },
+    { title: 'LESLIE', color: '#f97316', on: ['leslie_on', 66],
+      controls: [
+        ['leslie_speed', 67, 'Speed', 0, 3],
+        ['leslie_ramp', 68, 'Ramp', 0.05, 10],
+        ['leslie_balance', 69, 'Horn', 0, 1],
+        ['leslie_depth', 70, 'Depth', 0, 1],
+        ['leslie_drive', 71, 'Drive', 0, 1],
+        ['low_cpu', 72, 'Low CPU', 0, 1]
+      ] },
+    { title: 'TREMOLO', color: '#fbbf24', on: ['tremolo_on', 73],
+      controls: [
+        ['tremolo_depth', 74, 'Depth', 0, 1],
+        ['tremolo_rate', 75, 'Rate', 0.1, 12],
+        ['tremolo_shape', 76, 'Shape', 0, 2]
+      ] },
+    { title: 'CHORUS', color: '#38bdf8', on: ['chorus_on', 77],
+      controls: [
+        ['chorus_mix', 78, 'Mix', 0, 1],
+        ['chorus_rate', 79, 'Rate', 0.1, 5],
+        ['chorus_depth', 80, 'Depth', 0, 1]
+      ] },
+    { title: 'FLANGER', color: '#c084fc', on: ['flanger_on', 81],
+      controls: [
+        ['flanger_mix', 82, 'Mix', 0, 1],
+        ['flanger_rate', 83, 'Rate', 0.05, 8],
+        ['flanger_depth', 84, 'Depth', 0, 1]
+      ] },
+    { title: 'OCTAVER', color: '#4ade80', on: ['octave_on', 85],
+      controls: [
+        ['octave_sub', 86, 'Sub', 0, 1],
+        ['octave_up', 87, 'Upper', 0, 1],
+        ['octave_mix', 88, 'Mix', 0, 1]
+      ] }
   ];
   const PEDAL_CHOICES = {
     delay_preset: DELAY_PRESET_NAMES,
     echo_mode: ECHO_MODE_NAMES,
-    body_type: BODY_TYPE_NAMES
+    body_type: BODY_TYPE_NAMES,
+    wah_mode: WAH_MODE_NAMES,
+    wah_voicing: WAH_VOICING_NAMES,
+    wah_shape: WAH_SHAPE_NAMES,
+    leslie_speed: LESLIE_SPEED_NAMES,
+    low_cpu: ON_OFF_NAMES,
+    tremolo_shape: TREMOLO_SHAPE_NAMES
   };
   const pedalHost = $('pedals');
   for (const def of PEDAL_DEFS) {
@@ -436,10 +568,11 @@
     }
     {
       const v = values[styleParam.i] ?? styleParam.min;
-      const k = Math.max(0, Math.min(styleNames.length - 1,
-        Math.round((v - styleParam.min) / (styleParam.max - styleParam.min || 1) * (styleNames.length - 1))));
-      if (document.activeElement !== styleSel) styleSel.value = String(k);
-      styleVal.textContent = styleNames[k] || '';
+      const active = valueIndex(styleParam, v, styleNames.length);
+      styleButtons.forEach((button, k) => {
+        button.classList.toggle('active', k === active);
+        button.setAttribute('aria-pressed', k === active ? 'true' : 'false');
+      });
     }
     {
       const v = values[bassStyleParam.i] ?? bassStyleParam.min;
@@ -567,12 +700,6 @@
     const v = vibe.values[presetParam.i] ?? presetParam.min;
     const k = valueIndex(presetParam, v, DELAY_PRESET_NAMES.length);
     vibe.send(new Uint8Array([0x28, (k + 1) % DELAY_PRESET_NAMES.length]));
-    refresh();
-  });
-  $('next-style').addEventListener('click', () => {
-    const v = vibe.values[styleParam.i] ?? styleParam.min;
-    const k = valueIndex(styleParam, v, styleNames.length);
-    vibe.send(new Uint8Array([0x29, (k + 1) % styleNames.length]));
     refresh();
   });
   const busyStatus = /loader busy|loading |parsing uploaded|uploading|clearing|slot [1-4] cleared/i;
@@ -703,6 +830,11 @@
       if (id === 'echo_mode' && !names.length) names = ECHO_MODE_NAMES.slice();
       if (id === 'body_type' && !names.length) names = BODY_TYPE_NAMES.slice();
       if (id === 'slap_tone' && !names.length) names = SLAP_TONE_NAMES.slice();
+      if (id === 'wah_mode' && !names.length) names = WAH_MODE_NAMES.slice();
+      if (id === 'wah_voicing' && !names.length) names = WAH_VOICING_NAMES.slice();
+      if (id === 'wah_shape' && !names.length) names = WAH_SHAPE_NAMES.slice();
+      if (id === 'leslie_speed' && !names.length) names = LESLIE_SPEED_NAMES.slice();
+      if (id === 'low_cpu' && !names.length) names = ON_OFF_NAMES.slice();
       if (typeof value === 'string' && names.length) {
         const k = names.findIndex((c) => c.toLowerCase() === value.toLowerCase());
         return k >= 0 ? Math.min(p.max, k) : def;
@@ -719,15 +851,14 @@
       set('slot' + (i + 1) + '_bypass', s.on === false || s.bypass === true ? 1 : 0);
     }
     if (cfg.chain !== undefined) set('chain_slots', cfg.chain);
-    const eq = cfg.tone || {};
-    set('eq_bass', eq.bass); set('eq_mid', eq.mid); set('eq_treble', eq.treble);
-    set('eq_on', eq.on === undefined ? 1 : (eq.on ? 1 : 0));
-
     const fx = cfg.fx || {};
     /* A style is a one-shot patch: apply it first, then let explicit settings
      * win. The firmware does the same when loading a config from media. */
-    if (cfg.style !== undefined || cfg.style_preset !== undefined)
-      setChoice('style_preset', cfg.style !== undefined ? cfg.style : cfg.style_preset, 0);
+    const styleRequested = cfg.style !== undefined ? cfg.style : cfg.style_preset;
+    const styleIndex = styleRequested === undefined ? null : choice('style_preset', styleRequested, 0);
+    if (styleIndex !== null) set('style_preset', styleIndex);
+    const g = cfg.guitar || {};
+    const legacyStyle = styleIndex === null || styleIndex <= 8;
 
     /* Set the preset first: a preset write also loads its time/feedback/mix. */
     if (fx.delay_preset !== undefined) setChoice('delay_preset', fx.delay_preset, 1);
@@ -735,17 +866,36 @@
       if (id === 'delay_preset' || fx[id] === undefined) continue;
       if (id === 'echo_mode') setChoice(id, fx[id], 1);
       else if (id === 'body_type') setChoice(id, fx[id], 0);
+      else if (id === 'wah_mode') setChoice(id, fx[id], 2);
+      else if (id === 'wah_voicing') setChoice(id, fx[id], 0);
+      else if (id === 'wah_shape') setChoice(id, fx[id], 0);
+      else if (id === 'leslie_speed') setChoice(id, fx[id], 1);
+      else if (id === 'low_cpu') setChoice(id, fx[id], 0);
       else set(id, fx[id]);
     }
 
-    const g = cfg.guitar || {};
     /* Mirrors the firmware's guitar.body_* aliases for flat fx body keys. */
     if (g.body_on !== undefined || g.body !== undefined)
       set('body_on', (g.body_on !== undefined ? g.body_on : g.body) ? 1 : 0);
     if (g.body_type !== undefined) setChoice('body_type', g.body_type, 0);
     if (g.body_mix !== undefined) set('body_mix', g.body_mix);
 
+    /* The instrument must be resolved before EQ: Bass / Upright Bass supplies
+     * +18 / -9 / -14 dB when no tone object is saved. Explicit tone keys win. */
     set('string_type', choice('string_type', g.type, 0));
+    const stringParam = vibe.params[ids.get('string_type')];
+    const styleType = styleIndex !== null && styleIndex >= 9 && styleIndex < STYLE_TYPES.length ?
+                      STYLE_TYPES[styleIndex] : undefined;
+    const selectedType = g.type !== undefined ? choice('string_type', g.type, 0) :
+                         styleType !== undefined ? styleType :
+                         (stringParam && vibe.values[stringParam.i] !== undefined ? vibe.values[stringParam.i] : 0);
+    const bassEq = legacyStyle && (selectedType === 1 || selectedType === 4);
+    const eq = cfg.tone || {};
+    set('eq_bass', eq.bass !== undefined ? eq.bass : (legacyStyle ? (bassEq ? 18 : 0) : undefined));
+    set('eq_mid', eq.mid !== undefined ? eq.mid : (legacyStyle ? (bassEq ? -9 : 0) : undefined));
+    set('eq_treble', eq.treble !== undefined ? eq.treble : (legacyStyle ? (bassEq ? -14 : 0) : undefined));
+    set('eq_on', eq.on !== undefined ? (eq.on ? 1 : 0) : (legacyStyle ? 1 : undefined));
+
     set('pick_position', choice('pick_position', g.pick, 1));
     set('bass_style', choice('bass_style', g.style, 0));
     set('damping', g.damping); set('brightness', g.brightness); set('output_level', g.level);
